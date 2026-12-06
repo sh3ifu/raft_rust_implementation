@@ -50,11 +50,17 @@ impl Term {
         self.0
     }
 
-    /// Returns the term that follows this one.
+    /// Returns the term that follows this one, or `None` if this is the last
+    /// representable term (`u64::MAX`).
     ///
     /// A candidate increments its current term when it starts an election.
-    pub const fn next(self) -> Self {
-        Self(self.0 + 1)
+    /// Terms must never wrap around: a wrapped term would look older than
+    /// every term seen before it.
+    pub const fn next(self) -> Option<Self> {
+        match self.0.checked_add(1) {
+            Some(term) => Some(Self(term)),
+            None => None,
+        }
     }
 }
 
@@ -105,8 +111,14 @@ mod tests {
     #[test]
     fn terms_start_at_zero_and_increase() {
         assert_eq!(Term::default(), Term::ZERO);
-        assert_eq!(Term::ZERO.next(), Term::new(1));
+        assert_eq!(Term::ZERO.next(), Some(Term::new(1)));
         assert!(Term::new(2) > Term::new(1));
+    }
+
+    #[test]
+    fn the_last_term_has_no_successor() {
+        assert_eq!(Term::new(u64::MAX - 1).next(), Some(Term::new(u64::MAX)));
+        assert_eq!(Term::new(u64::MAX).next(), None);
     }
 
     #[test]
