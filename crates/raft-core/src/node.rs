@@ -17,8 +17,8 @@
 //!
 //! Every call to [`Node::step`] returns one of three kinds of batch:
 //!
-//! * `[Persist(state)]` alone. The hard state changed and must be written
-//!   (e.g. write and `fsync`). Everything the call produced (vote responses,
+//! * `[Persist { token, state }]` alone. The hard state changed and must be
+//!   written (e.g. write and `fsync`). Everything the call produced (vote responses,
 //!   `RequestVote`s, heartbeats, `AppendEntries` responses, timer arming) is
 //!   held inside the node.
 //! * Nothing. A write is still in flight, so whatever this call produced is
@@ -28,11 +28,12 @@
 //!   [`Effect::ArmTimer`]. The hard state is durable; these are the held
 //!   effects (oldest first) plus this call's, and may be executed right away.
 //!
-//! At most one write is in flight at a time. When it completes, the host
-//! reports the outcome as an event:
+//! At most one write is in flight at a time. Each write carries a fresh
+//! [`PersistToken`], and when it completes the host reports the outcome as an
+//! event carrying that same token:
 //!
-//! * [`Event::Persisted`] with the state that was written. If the node's state
-//!   moved on in the meantime, the result is the next `[Persist(state)]`;
+//! * [`Event::Persisted`]. If the node's state moved on in the meantime, the
+//!   result is the next `[Persist { token, state }]`;
 //!   otherwise it is every held effect. Only the latest state is written, so
 //!   a state the node passed through during the write may never reach the
 //!   disk. Releasing effects produced in such an older state is still safe
@@ -40,13 +41,27 @@
 //!   same term with the same vote) is durable, a restarted node rejects every
 //!   request of the earlier term and so can never contradict what was said
 //!   in it.
-//! * [`Event::PersistFailed`]. The node drops every held effect, halts and
+//! * [`Event::PersistFailed`] for the write in flight. The node drops every
+//!   held effect, halts and
 //!   answers every later call with [`Error::Halted`]: its in-memory state is
 //!   ahead of the disk, and continuing on it could make it vote twice in one
 //!   term after a restart. The host must discard the node (and its timers)
 //!   and rebuild it with [`Node::new`] from what is actually on stable
 //!   storage. Nothing depending on the failed state was ever released, so
 //!   the rebuilt node is free to act on the older state.
+//!
+//! An outcome whose token is not the one in flight (a late or duplicated
+//! report of an earlier write, or one sent while nothing is in flight) is
+//! rejected with [`Error::UnexpectedPersistResult`] and changes nothing: the
+//! node keeps its held effects and keeps waiting for the current write. In
+//! particular a stale failure never halts the node.
+//!
+//! Persist tokens, like timer tokens, are only unique within one `Node`
+//! value. When the host replaces a node (after a failure or a restart) it must
+//! fence everything the old one started: outstanding writes must have
+//! completed or been abandoned before the replacement reads stable storage,
+//! and their outcomes, like the old node's timers, must never be delivered to
+//! the replacement.
 //!
 //! On restart, the host passes the last durable [`HardState`] to
 //! [`Node::new`]. If the process crashed with a write in flight, either the
@@ -66,7 +81,8 @@
 //! fires: for [`TimerKind::Election`], a fresh random delay from a range such
 //! as 150–300 ms on every arming (§5.2); for [`TimerKind::Heartbeat`], a fixed
 //! interval well below the smallest election timeout. When it fires, the host
-//! delivers [`Event::Timeout`] with the token it was armed with.
+//! delivers [`Event::Timeout`] with the token it was armed with. Armings made
+//! while a write is in flight are coalesced: only the newest one is released.
 //!
 //! The host should cancel the replaced timer, but does not have to: a timeout
 //! whose token is not the current one is ignored, so late deliveries of
@@ -94,7 +110,8 @@
 //!   `nextIndex` / `matchIndex` and never retries with an earlier index.
 //! * Terms are `u64`. A node whose term is already `u64::MAX` cannot start an
 //!   election: its election timeout re-arms the election timer and does
-//!   nothing else (no new term, no vote, no messages). It can still vote for,
+//!   nothing else (no new term, no vote, no messages); a candidate of term
+//!   `u64::MAX` stays a candidate and can still collect its votes. It can still vote for,
 //!   and follow, a leader of term `u64::MAX`.
 
 use std::collections::BTreeSet;
@@ -143,6 +160,11 @@ pub enum TimerKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimerToken(u64);
 
+/// Identifies one write requested by [`Effect::Persist`], so that its outcome
+/// can be matched to it and late or duplicated outcomes can be rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PersistToken(u64);
+
 /// An input to a node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -155,11 +177,13 @@ pub enum Event {
         /// The message itself.
         message: Message,
     },
-    /// The [`Effect::Persist`] carrying this state is now on stable storage.
-    Persisted(HardState),
-    /// The write requested by the pending [`Effect::Persist`] failed. The
-    /// node halts; see the [module documentation](self).
-    PersistFailed,
+    /// The write requested by the [`Effect::Persist`] with this token is now
+    /// on stable storage.
+    Persisted(PersistToken),
+    /// The write requested by the [`Effect::Persist`] with this token failed.
+    /// If it is the write in flight the node halts; see the
+    /// [module documentation](self).
+    PersistFailed(PersistToken),
 }
 
 /// An action the host must carry out on behalf of a node.
@@ -169,9 +193,14 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Durably store this state, then report the outcome with
-    /// [`Event::Persisted`] or [`Event::PersistFailed`]. Always the only
-    /// effect of its batch.
-    Persist(HardState),
+    /// [`Event::Persisted`] or [`Event::PersistFailed`] carrying `token`.
+    /// Always the only effect of its batch.
+    Persist {
+        /// Identifies this write; hand it back with the outcome.
+        token: PersistToken,
+        /// The state to store.
+        state: HardState,
+    },
     /// Send a message to another server. Delivery may fail; Raft copes.
     Send {
         /// Destination.
@@ -203,8 +232,10 @@ pub struct Node {
     timer_token: TimerToken,
     /// Last hard state the host acknowledged as written.
     durable: HardState,
-    /// State carried by the `Persist` the host is currently writing.
-    persisting: Option<HardState>,
+    /// Token and state of the `Persist` the host is currently writing.
+    persisting: Option<(PersistToken, HardState)>,
+    /// Token of the most recently requested write.
+    persist_token: PersistToken,
     /// Effects held back until the current hard state is durable.
     outbox: Outbox,
     /// Set once a write failed; the node then refuses every event.
@@ -271,6 +302,7 @@ impl Node {
             timer_token: TimerToken(0),
             durable: hard_state,
             persisting: None,
+            persist_token: PersistToken(0),
             outbox: Outbox::default(),
             halted: false,
         };
@@ -348,7 +380,7 @@ impl Node {
     /// batch. Fails with [`Error::Halted`] once a write has failed (including
     /// for the [`Event::PersistFailed`] that causes it), and with
     /// [`Error::UnexpectedPersistResult`], without changing anything, if a
-    /// persist outcome does not match the write in flight.
+    /// persist outcome's token does not match the write in flight.
     pub fn step(&mut self, event: Event) -> Result<Vec<Effect>, Error> {
         if self.halted {
             return Err(Error::Halted);
@@ -358,15 +390,15 @@ impl Node {
         match event {
             Event::Timeout(token) => self.handle_timeout(token, &mut pending),
             Event::Message { from, message } => self.handle_message(from, message, &mut pending),
-            Event::Persisted(state) => {
-                if self.persisting != Some(state) {
-                    return Err(Error::UnexpectedPersistResult);
+            Event::Persisted(token) => match self.persisting {
+                Some((current, state)) if current == token => {
+                    self.persisting = None;
+                    self.durable = state;
                 }
-                self.persisting = None;
-                self.durable = state;
-            }
-            Event::PersistFailed => {
-                if self.persisting.is_none() {
+                _ => return Err(Error::UnexpectedPersistResult),
+            },
+            Event::PersistFailed(token) => {
+                if self.persisting.map(|(current, _)| current) != Some(token) {
                     return Err(Error::UnexpectedPersistResult);
                 }
                 self.halt();
@@ -394,8 +426,12 @@ impl Node {
             }
             effects
         } else if self.persisting.is_none() {
-            self.persisting = Some(current);
-            vec![Effect::Persist(current)]
+            self.persist_token = PersistToken(self.persist_token.0 + 1);
+            self.persisting = Some((self.persist_token, current));
+            vec![Effect::Persist {
+                token: self.persist_token,
+                state: current,
+            }]
         } else {
             Vec::new()
         }

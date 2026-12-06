@@ -15,16 +15,20 @@ built from scratch as a learning project and grown step by step towards producti
 `raft-core` enforces Figure 2's rule that `currentTerm` and `votedFor` reach stable storage
 before the server responds to anyone:
 
-1. When an event changes the hard state, `Node::step` returns a lone `Effect::Persist(state)`.
+1. When an event changes the hard state, `Node::step` returns a lone `Effect::Persist { token, state }`.
    Every message and timer arming that the event produced is held inside the node, and so is
    anything produced by later events while that write is in flight, including a repeated
    answer to a retransmitted `RequestVote`.
 2. The host writes the state atomically (e.g. write and `fsync`) and reports the outcome with
-   `Event::Persisted(state)`. The node then releases the held effects, or requests the next
+   `Event::Persisted(token)`. The node then releases the held effects, or requests the next
    write first if its state moved on in the meantime.
-3. If the write fails, the host reports `Event::PersistFailed`. The node drops what it held
-   and halts (every later call returns `Error::Halted`). The host must discard it and rebuild
-   it with `Node::new` from the state that is actually on disk.
+3. If the write fails, the host reports `Event::PersistFailed(token)`. The node drops what it
+   held and halts (every later call returns `Error::Halted`). The host must discard it and
+   rebuild it with `Node::new` from the state that is actually on disk.
+4. An outcome whose token is not the write in flight (late or duplicated) is rejected with
+   `Error::UnexpectedPersistResult` and changes nothing. Tokens are only unique per `Node`
+   value, so when replacing a node the host must fence its outstanding writes, write
+   outcomes and timers so none of them reach the replacement.
 
 After a crash the host restarts the node from the last durable hard state. A write that was
 in flight either landed or did not; in both cases nothing that depended on it was sent, so a

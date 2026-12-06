@@ -17,8 +17,9 @@ pub enum Error {
     /// host must discard it and rebuild it from what is on stable storage.
     Halted,
     /// The host reported the result of a write the node is not waiting for:
-    /// nothing is in flight, or the acknowledged state is not the one that is.
-    /// The event was ignored.
+    /// nothing is in flight, or the token is not the one of the write in
+    /// flight (a late or duplicated outcome). The event was ignored; the node
+    /// is unchanged and still waits for the current write.
     UnexpectedPersistResult,
     /// The node's own id is not among the cluster members.
     NotAMember(NodeId),

@@ -10,9 +10,12 @@
 //! * no server votes for two candidates in the same term,
 //! * every effect batch has the documented shape: `Persist` alone, or sends
 //!   followed by at most one `ArmTimer`, and
-//! * nothing is sent while a write is in flight or before the state it
-//!   reveals is durable; in particular every granted vote that goes out is
-//!   either itself on "disk" or superseded there by a later term.
+//! * nothing is sent, and no timer armed, while a write is in flight or
+//!   before the state it depends on is durable; in particular every granted
+//!   vote that goes out is either itself on "disk" or superseded there by a
+//!   later term, and
+//! * every timer the host arms is the node's newest arming, so coalesced
+//!   armings release only the latest token, and tokens only move forward.
 //!
 //! The simulator's "persisted" state is a map in memory. It stands in for
 //! stable storage only so that the durability contract can be checked and
@@ -25,8 +28,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use raft_core::{
     AppendEntriesRequest, AppendEntriesResponse, Config, Effect, Error, Event, HardState, LogId,
-    LogIndex, Message, Node, NodeId, RequestVoteRequest, RequestVoteResponse, Role, Term,
-    TimerKind, TimerToken,
+    LogIndex, Message, Node, NodeId, PersistToken, RequestVoteRequest, RequestVoteResponse, Role,
+    Term, TimerKind, TimerToken,
 };
 
 fn id(n: u64) -> NodeId {
@@ -86,6 +89,22 @@ fn from(n: u64, message: Message) -> Event {
     Event::Message {
         from: id(n),
         message,
+    }
+}
+
+/// The state an effect asks to persist, if it is a `Persist`.
+fn persist(effect: &Effect) -> Option<HardState> {
+    match effect {
+        Effect::Persist { state, .. } => Some(*state),
+        _ => None,
+    }
+}
+
+/// The state requested by a batch made of a lone `Persist`, if it is one.
+fn only_persist(effects: &[Effect]) -> Option<HardState> {
+    match effects {
+        [effect] => persist(effect),
+        _ => None,
     }
 }
 
@@ -149,7 +168,7 @@ struct Sim {
     /// In-memory stand-in for each host's stable storage.
     persisted: BTreeMap<NodeId, HardState>,
     /// Writes requested by a `Persist` and not completed yet.
-    in_flight: BTreeMap<NodeId, HardState>,
+    in_flight: BTreeMap<NodeId, (PersistToken, HardState)>,
     /// Nodes whose writes wait for the test to complete or fail them.
     manual_persist: BTreeSet<NodeId>,
     /// Token of the timer each host last actually armed.
@@ -252,14 +271,17 @@ impl Sim {
         for effect in effects {
             assert!(!timer_armed, "{n}: ArmTimer must be the last effect");
             match effect {
-                Effect::Persist(hard_state) => {
+                Effect::Persist {
+                    token,
+                    state: hard_state,
+                } => {
                     assert_eq!(batch_len, 1, "{n}: Persist must be alone in its batch");
                     assert_eq!(
                         hard_state,
                         self.nodes[&n].hard_state(),
                         "{n}: Persist must carry the node's state"
                     );
-                    let previous = self.in_flight.insert(n, hard_state);
+                    let previous = self.in_flight.insert(n, (token, hard_state));
                     assert_eq!(previous, None, "{n}: two writes in flight");
                     if !self.manual_persist.contains(&n) {
                         released = self.complete_persist(n.get());
@@ -303,6 +325,26 @@ impl Sim {
                 }
                 Effect::ArmTimer { kind, token } => {
                     timer_armed = true;
+                    assert!(
+                        !self.in_flight.contains_key(&n),
+                        "{n}: armed a timer while a write was in flight"
+                    );
+                    assert_eq!(
+                        self.persisted[&n],
+                        self.nodes[&n].hard_state(),
+                        "{n}: armed a timer before persisting the state it depends on"
+                    );
+                    // Armings held during a write are coalesced: only the
+                    // newest may come out, and never one older than the
+                    // timer the host already has.
+                    assert_eq!(
+                        (kind, token),
+                        self.nodes[&n].armed_timer(),
+                        "{n}: released a timer that is not the newest arming"
+                    );
+                    if let Some(&previous) = self.timers.get(&n) {
+                        assert!(token > previous, "{n}: timer token went backwards");
+                    }
                     self.timers.insert(n, token);
                     if let Some(c) = &mut self.clock {
                         let delay = match kind {
@@ -321,13 +363,14 @@ impl Sim {
     }
 
     /// Writes node `n`'s in-flight state to "disk", without telling the node.
-    fn land_write(&mut self, n: NodeId) -> HardState {
-        let hard_state = self.in_flight.remove(&n).expect("no write in flight");
+    /// Returns the write's token, to acknowledge it with.
+    fn land_write(&mut self, n: NodeId) -> PersistToken {
+        let (token, hard_state) = self.in_flight.remove(&n).expect("no write in flight");
         if let Some(candidate) = hard_state.voted_for {
             self.record_vote(n, hard_state.current_term, candidate);
         }
         self.persisted.insert(n, hard_state);
-        hard_state
+        token
     }
 
     /// Records that `n` voted for `candidate` in `term`, on disk or on the
@@ -339,20 +382,22 @@ impl Sim {
 
     /// Node `n`'s write succeeds; returns the effects this releases.
     fn complete_persist(&mut self, n: u64) -> Vec<Effect> {
-        let hard_state = self.land_write(id(n));
-        self.step(id(n), Event::Persisted(hard_state))
+        let token = self.land_write(id(n));
+        self.step(id(n), Event::Persisted(token))
     }
 
     /// Node `n`'s write fails: nothing reaches the disk and the node halts.
-    /// The node is left in place, so the test can inspect it.
-    fn fail_persist(&mut self, n: u64) {
-        self.in_flight.remove(&id(n)).expect("no write in flight");
+    /// The node is left in place, so the test can inspect it. Returns the
+    /// failed write's token.
+    fn fail_persist(&mut self, n: u64) -> PersistToken {
+        let (token, _) = self.in_flight.remove(&id(n)).expect("no write in flight");
         let result = self
             .nodes
             .get_mut(&id(n))
             .unwrap()
-            .step(Event::PersistFailed);
+            .step(Event::PersistFailed(token));
         assert_eq!(result, Err(Error::Halted));
+        token
     }
 
     fn check_election_safety(&mut self) {
@@ -524,7 +569,7 @@ fn candidate_votes_for_itself_and_persists_before_asking() {
     let mut sim = Sim::new(3);
     let effects = sim.fire(1);
 
-    assert_eq!(effects[0], Effect::Persist(hard(1, Some(1))));
+    assert_eq!(persist(&effects[0]), Some(hard(1, Some(1))));
     assert_eq!(effects[1], send(2, request_vote(1, 1, LogId::ZERO)));
     assert_eq!(effects[2], send(3, request_vote(1, 1, LogId::ZERO)));
     assert!(matches!(
@@ -723,7 +768,7 @@ fn duplicate_self_and_foreign_votes_are_not_counted() {
 
     let effects = sim.step(id(1), from(3, vote(1, true)));
     assert_eq!(sim.node(1).role(), Role::Leader);
-    assert!(!matches!(effects[0], Effect::Persist(_)));
+    assert_eq!(persist(&effects[0]), None);
     assert_eq!(
         effects[..4],
         [2, 3, 4, 5].map(|n| send(n, heartbeat(1, 1, LogId::ZERO)))
@@ -735,7 +780,7 @@ fn one_vote_per_term_survives_a_restart() {
     let mut sim = Sim::new(3);
 
     let effects = sim.step(id(3), from(1, request_vote(1, 1, LogId::ZERO)));
-    assert_eq!(effects[0], Effect::Persist(hard(1, Some(1))));
+    assert_eq!(persist(&effects[0]), Some(hard(1, Some(1))));
     assert_eq!(effects[1], send(1, vote(1, true)));
     assert!(matches!(
         effects[2],
@@ -764,7 +809,7 @@ fn one_vote_per_term_survives_a_restart() {
 
     // A new term frees the vote.
     let effects = sim.step(id(3), from(2, request_vote(2, 2, LogId::ZERO)));
-    assert_eq!(effects[0], Effect::Persist(hard(2, Some(2))));
+    assert_eq!(persist(&effects[0]), Some(hard(2, Some(2))));
     assert_eq!(effects[1], send(2, vote(2, true)));
 }
 
@@ -787,7 +832,7 @@ fn votes_go_only_to_candidates_with_an_up_to_date_log() {
 
         // The higher term is adopted either way; the vote only if granted.
         let expected = hard(4, granted.then_some(1));
-        assert_eq!(effects[0], Effect::Persist(expected), "{why}");
+        assert_eq!(persist(&effects[0]), Some(expected), "{why}");
         assert_eq!(effects[1], send(1, vote(4, granted)), "{why}");
     }
 }
@@ -820,7 +865,7 @@ fn leader_steps_down_on_seeing_a_higher_term() {
     sim.deliver_all();
 
     let effects = sim.step(id(1), from(2, append_response(5, false)));
-    assert_eq!(effects[0], Effect::Persist(hard(5, None)));
+    assert_eq!(persist(&effects[0]), Some(hard(5, None)));
     assert!(matches!(
         effects[1],
         Effect::ArmTimer {
@@ -839,7 +884,7 @@ fn single_node_cluster_elects_itself() {
     let mut sim = Sim::new(1);
     let effects = sim.fire(1);
 
-    assert_eq!(effects[0], Effect::Persist(hard(1, Some(1))));
+    assert_eq!(persist(&effects[0]), Some(hard(1, Some(1))));
     assert!(matches!(
         effects[1],
         Effect::ArmTimer {
@@ -1012,7 +1057,7 @@ fn delayed_write_holds_every_effect_until_acknowledged() {
 
     // The vote is decided in memory, but only the write goes out.
     let effects = sim.step(id(3), from(1, request_vote(1, 1, LogId::ZERO)));
-    assert_eq!(effects, vec![Effect::Persist(hard(1, Some(1)))]);
+    assert_eq!(only_persist(&effects), Some(hard(1, Some(1))));
 
     // A retransmission while the write is in flight must not repeat a vote
     // that is not durable; a competing candidate's denial is held as well,
@@ -1028,13 +1073,6 @@ fn delayed_write_holds_every_effect_until_acknowledged() {
     assert_eq!(sim.fire(3), Vec::new());
     assert!(sim.queue.is_empty());
     assert_eq!(sim.node(3).durable_hard_state(), hard(0, None));
-
-    // An acknowledgement for some other state is rejected without effect.
-    let node = sim.nodes.get_mut(&id(3)).unwrap();
-    assert_eq!(
-        node.step(Event::Persisted(hard(1, Some(2)))),
-        Err(Error::UnexpectedPersistResult)
-    );
 
     // Once durable, every held effect is released in order, consistently.
     let effects = sim.complete_persist(3);
@@ -1065,8 +1103,8 @@ fn state_that_moves_on_during_a_write_is_written_next() {
         Vec::new()
     );
     assert_eq!(
-        sim.complete_persist(3),
-        vec![Effect::Persist(hard(2, Some(2)))]
+        only_persist(&sim.complete_persist(3)),
+        Some(hard(2, Some(2)))
     );
     assert!(sim.queue.is_empty());
 
@@ -1086,7 +1124,7 @@ fn failed_write_halts_the_node_without_sending_anything() {
 
     sim.step(id(3), from(1, request_vote(1, 1, LogId::ZERO)));
     sim.step(id(3), from(1, request_vote(1, 1, LogId::ZERO)));
-    sim.fail_persist(3);
+    let failed = sim.fail_persist(3);
 
     let node = sim.nodes.get_mut(&id(3)).unwrap();
     assert!(node.is_halted());
@@ -1095,8 +1133,8 @@ fn failed_write_halts_the_node_without_sending_anything() {
         from(1, request_vote(1, 1, LogId::ZERO)),
         from(2, heartbeat(1, 2, LogId::ZERO)),
         Event::Timeout(token),
-        Event::Persisted(hard(1, Some(1))),
-        Event::PersistFailed,
+        Event::Persisted(failed),
+        Event::PersistFailed(failed),
     ] {
         assert_eq!(node.step(event), Err(Error::Halted));
     }
@@ -1110,10 +1148,8 @@ fn failed_write_halts_the_node_without_sending_anything() {
     sim.manual_persist.clear();
     assert_eq!(sim.node(3).hard_state(), hard(0, None));
     let effects = sim.step(id(3), from(2, request_vote(1, 2, LogId::ZERO)));
-    assert_eq!(
-        effects[..2],
-        [Effect::Persist(hard(1, Some(2))), send(2, vote(1, true))]
-    );
+    assert_eq!(persist(&effects[0]), Some(hard(1, Some(2))));
+    assert_eq!(effects[1], send(2, vote(1, true)));
     assert_eq!(sim.queue.len(), 1);
 }
 
@@ -1124,7 +1160,7 @@ fn acknowledged_writes_release_elections_and_step_downs_normally() {
     sim.manual_persist.insert(id(2));
 
     // A candidate's self-vote is durable before it asks for votes.
-    assert_eq!(sim.fire(1), vec![Effect::Persist(hard(1, Some(1)))]);
+    assert_eq!(only_persist(&sim.fire(1)), Some(hard(1, Some(1))));
     assert!(sim.queue.is_empty());
     let effects = sim.complete_persist(1);
     assert_eq!(
@@ -1142,7 +1178,7 @@ fn acknowledged_writes_release_elections_and_step_downs_normally() {
 
     // A higher term seen in a heartbeat is durable before it is answered.
     let effects = sim.step(id(2), from(1, heartbeat(1, 1, LogId::ZERO)));
-    assert_eq!(effects, vec![Effect::Persist(hard(1, None))]);
+    assert_eq!(only_persist(&effects), Some(hard(1, None)));
     let effects = sim.complete_persist(2);
     assert_eq!(effects[0], send(1, append_response(1, true)));
     assert!(election_timer(&effects[1]));
@@ -1196,6 +1232,180 @@ fn election_at_the_last_term_is_a_no_op() {
 
     // The node still takes part in the last term.
     let effects = sim.step(id(2), from(1, request_vote(u64::MAX, 1, LogId::ZERO)));
-    assert_eq!(effects[0], Effect::Persist(hard(u64::MAX, Some(1))));
+    assert_eq!(persist(&effects[0]), Some(hard(u64::MAX, Some(1))));
     assert_eq!(effects[1], send(1, vote(u64::MAX, true)));
+}
+
+#[test]
+fn candidate_timing_out_at_the_last_term_keeps_its_candidacy() {
+    let max = u64::MAX;
+    let mut sim = Sim::with_state(3, |_| (hard(max - 1, None), LogId::ZERO));
+
+    // From the second-to-last term an election is still possible.
+    let effects = sim.fire(1);
+    assert_eq!(persist(&effects[0]), Some(hard(max, Some(1))));
+    assert_eq!(
+        effects[1..3],
+        [
+            send(2, request_vote(max, 1, LogId::ZERO)),
+            send(3, request_vote(max, 1, LogId::ZERO))
+        ]
+    );
+    assert!(election_timer(&effects[3]));
+    assert_eq!(effects.len(), 4);
+    assert_eq!(sim.node(1).role(), Role::Candidate);
+
+    // It times out again before any vote arrives: there is no next term, so
+    // it only re-arms its election timer and stays a candidate of the last
+    // term, without writing or sending anything.
+    let effects = sim.fire(1);
+    assert_eq!(effects.len(), 1);
+    assert!(election_timer(&effects[0]));
+    let node = sim.node(1);
+    assert_eq!(node.role(), Role::Candidate);
+    assert_eq!(node.hard_state(), hard(max, Some(1)));
+    assert_eq!(sim.queue.len(), 2);
+
+    // The requests it already sent can still win the last term.
+    sim.deliver_all();
+    assert_eq!(sim.node(1).role(), Role::Leader);
+    assert_eq!(sim.node(1).current_term(), term(max));
+    assert_eq!(sim.agreed_leader(), Some(id(1)));
+}
+
+#[test]
+fn stale_persist_outcomes_are_rejected_without_losing_effects() {
+    let mut sim = Sim::new(3);
+    sim.manual_persist.insert(id(3));
+
+    sim.step(id(3), from(1, request_vote(1, 1, LogId::ZERO)));
+    let first = sim.in_flight[&id(3)].0;
+    sim.step(id(3), from(2, request_vote(2, 2, LogId::ZERO)));
+    assert_eq!(
+        only_persist(&sim.complete_persist(3)),
+        Some(hard(2, Some(2)))
+    );
+    let second = sim.in_flight[&id(3)].0;
+    assert_ne!(first, second);
+
+    // Late and duplicated outcomes of the first write arrive while the second
+    // is in flight. None of them is about the write in flight, so each is
+    // rejected and the node neither halts nor loses what it holds.
+    let node = sim.nodes.get_mut(&id(3)).unwrap();
+    for event in [
+        Event::PersistFailed(first),
+        Event::Persisted(first),
+        Event::PersistFailed(first),
+    ] {
+        assert_eq!(node.step(event), Err(Error::UnexpectedPersistResult));
+    }
+    assert!(!node.is_halted());
+    assert_eq!(node.durable_hard_state(), hard(1, Some(1)));
+    assert_eq!(node.hard_state(), hard(2, Some(2)));
+    assert!(sim.queue.is_empty());
+
+    // The real outcome of the second write still releases everything.
+    let effects = sim.complete_persist(3);
+    assert_eq!(
+        effects[..2],
+        [send(1, vote(1, true)), send(2, vote(2, true))]
+    );
+    assert!(election_timer(&effects[2]));
+    assert_eq!(effects.len(), 3);
+
+    // With nothing in flight, any outcome is unexpected.
+    let node = sim.nodes.get_mut(&id(3)).unwrap();
+    for event in [Event::Persisted(second), Event::PersistFailed(second)] {
+        assert_eq!(node.step(event), Err(Error::UnexpectedPersistResult));
+    }
+    assert!(!node.is_halted());
+}
+
+#[test]
+fn failure_of_the_write_in_flight_still_halts_after_a_stale_failure() {
+    let mut sim = Sim::new(3);
+    sim.manual_persist.insert(id(3));
+
+    sim.step(id(3), from(1, request_vote(1, 1, LogId::ZERO)));
+    let first = sim.in_flight[&id(3)].0;
+    sim.step(id(3), from(2, request_vote(2, 2, LogId::ZERO)));
+    sim.complete_persist(3);
+
+    let node = sim.nodes.get_mut(&id(3)).unwrap();
+    assert_eq!(
+        node.step(Event::PersistFailed(first)),
+        Err(Error::UnexpectedPersistResult)
+    );
+    assert!(!node.is_halted());
+
+    // The current write fails: the node halts as designed and drops what it
+    // held, including the durable term-1 vote it never announced.
+    let failed = sim.fail_persist(3);
+    assert_ne!(failed, first);
+    assert!(sim.node(3).is_halted());
+    assert!(sim.queue.is_empty());
+    assert_eq!(sim.persisted[&id(3)], hard(1, Some(1)));
+
+    sim.crash(3);
+    sim.restart(3);
+    assert_eq!(sim.node(3).hard_state(), hard(1, Some(1)));
+}
+
+#[test]
+fn skipped_intermediate_term_is_never_revealed_before_a_later_term_is_durable() {
+    let mut sim = Sim::new(3);
+    sim.manual_persist.insert(id(3));
+    let host_timer = sim.token(3);
+
+    // Term 1: a vote for n1, whose write is held by the host.
+    let effects = sim.step(id(3), from(1, request_vote(1, 1, LogId::ZERO)));
+    assert_eq!(only_persist(&effects), Some(hard(1, Some(1))));
+    // Term 2: a vote for n2, decided in memory only.
+    assert_eq!(
+        sim.step(id(3), from(2, request_vote(2, 2, LogId::ZERO))),
+        Vec::new()
+    );
+    // Term 3: a vote for n1 again.
+    assert_eq!(
+        sim.step(id(3), from(1, request_vote(3, 1, LogId::ZERO))),
+        Vec::new()
+    );
+    let (kind, newest) = sim.node(3).armed_timer();
+    assert_eq!(kind, TimerKind::Election);
+    assert_ne!(newest, host_timer);
+
+    // Acknowledging term 1 asks for term 3 straight away; term 2 is never
+    // written, and nothing is sent and no timer armed.
+    let effects = sim.complete_persist(3);
+    assert_eq!(only_persist(&effects), Some(hard(3, Some(1))));
+    assert!(sim.queue.is_empty());
+    assert_eq!(sim.token(3), host_timer);
+    assert_eq!(sim.persisted[&id(3)], hard(1, Some(1)));
+    assert_eq!(sim.step(id(3), Event::Timeout(host_timer)), Vec::new());
+
+    // Once term 3 is durable everything held comes out, with a single timer:
+    // the newest of the three coalesced armings.
+    let effects = sim.complete_persist(3);
+    assert_eq!(
+        effects,
+        vec![
+            send(1, vote(1, true)),
+            send(2, vote(2, true)),
+            send(1, vote(3, true)),
+            Effect::ArmTimer {
+                kind: TimerKind::Election,
+                token: newest,
+            },
+        ]
+    );
+    assert_eq!(sim.token(3), newest);
+    assert_eq!(sim.persisted[&id(3)], hard(3, Some(1)));
+
+    // Restarted from disk, the node is in term 3 and turns down a competing
+    // candidate of term 2.
+    sim.crash(3);
+    sim.restart(3);
+    assert_eq!(sim.node(3).hard_state(), hard(3, Some(1)));
+    let effects = sim.step(id(3), from(1, request_vote(2, 1, LogId::ZERO)));
+    assert_eq!(effects, vec![send(1, vote(3, false))]);
 }

@@ -28,5 +28,5 @@ pub use error::Error;
 pub use message::{
     AppendEntriesRequest, AppendEntriesResponse, Message, RequestVoteRequest, RequestVoteResponse,
 };
-pub use node::{Effect, Event, HardState, Node, Role, TimerKind, TimerToken};
+pub use node::{Effect, Event, HardState, Node, PersistToken, Role, TimerKind, TimerToken};
 pub use types::{LogIndex, NodeId, Term};
