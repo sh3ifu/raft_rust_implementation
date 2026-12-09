@@ -6,7 +6,8 @@ An implementation of the [Raft consensus algorithm](https://raft.github.io/) in 
 built from scratch as a learning project and grown step by step towards production quality.
 
 > **Status:** early development. Leader election (§5.1–5.2) and log replication (§5.3–5.4)
-> are implemented in `raft-core` for a fixed cluster; on-disk persistence, snapshots and
+> are implemented in `raft-core` for a fixed cluster and tested under a deterministic
+> fault-injecting simulator; on-disk persistence, snapshots and
 > membership changes are not. The core holds back everything that depends on
 > `currentTerm`, `votedFor` or the log until its host acknowledges that they are durable, but
 > no storage layer exists yet.
@@ -36,6 +37,44 @@ every election).
 - The leader commits the highest index stored on a majority, counting its own log only as far
   as it is durable, and only if that entry is from its current term (§5.4.2). Committed
   entries come out as `Effect::Apply`, in order, once each per `Node` value.
+
+## Fault-injecting simulator (v0.3)
+
+The test host in `crates/raft-core/tests/common/mod.rs` runs the unchanged core under a
+bounded schedule of faults drawn from a seeded PRNG (`Chaos`, tests in
+`crates/raft-core/tests/faults.rs`). Every collection it draws from is ordered and there is
+no wall clock, so a seed and cluster size name one run exactly.
+
+- **Faults:** message loss, duplication, delay and reordering; partitions and healing; crashes
+  with a write in flight (lost) or just after it landed; failing writes (the host discards the
+  halted node); restarts with `Node::new` from the last durable state; timeouts of superseded
+  timers and repeated outcomes of completed writes, which the node must ignore or reject
+  without changing; and timeouts and write outcomes of an earlier incarnation, which the host
+  fences. Each step is counted, and so is what took effect: `duplicate` only when a node
+  processes a message a second time, `reorder` only when it first processes a message after
+  one sent to it later, `fenced` only when an old incarnation's event is dropped while a newer
+  one runs. The sweep asserts every counter moved.
+- **Checks after every step** (Figure 3), including crashes, failed writes and network
+  changes: Election Safety; Leader Append-Only; Log Matching (no two durable entries share an
+  index and term but differ, and logs of running nodes and disks of crashed ones agree up to
+  any shared entry); Leader Completeness against each leader's log as it was at election,
+  crashed or deposed leaders included; a newly committed entry must be on a majority of disks
+  at the moment the commit index moves, before the node's own write of it lands; a node's
+  committed prefix never changes within an incarnation; State Machine Safety; in-order apply;
+  once the host has carried out a batch and no write is in flight, it has applied exactly up
+  to the node's `lastApplied` (the node counts entries applied when it commits them but may
+  hold the `Apply` effects until its write lands); and the durability contract. `commitIndex`, `lastApplied`
+  and the state machine are volatile, so a restarted node applies again from index 1; what
+  must survive is the log, including every entry the node applied.
+- **After the faults stop**, the cluster must elect a leader and bring every server to one
+  fully committed and applied log that keeps every entry ever committed.
+
+A failure reports its seed (or, for a hand-written scenario, the test to rerun), size,
+step, fault and the end of the trace. Replay a seeded run and print its full trace with
+
+```bash
+RAFT_SEED=17 RAFT_SIZE=5 cargo test -p raft-core --test faults replay -- --nocapture
+```
 
 ## Durability contract
 

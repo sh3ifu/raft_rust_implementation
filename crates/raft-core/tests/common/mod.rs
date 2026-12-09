@@ -5,6 +5,8 @@
 //! every step that
 //!
 //! * there is at most one leader per term (Election Safety),
+//! * a leader never deletes or overwrites an entry of its own log while it
+//!   leads (Leader Append-Only),
 //! * no server votes for two candidates in the same term,
 //! * every effect batch has the documented shape: `Persist` alone, or sends
 //!   and applied entries followed by at most one `ArmTimer`, and
@@ -15,14 +17,38 @@
 //!   that are on "disk",
 //! * every timer the host arms is the node's newest arming, so coalesced
 //!   armings release only the latest token, and tokens only move forward,
-//! * two logs that hold an entry with the same index and term agree on every
-//!   entry up to it (Log Matching),
+//! * no two entries ever written to stable storage share an index and term
+//!   but differ, and two logs (in memory for running nodes, on "disk" for
+//!   crashed ones) that hold an entry with the same index and term agree on
+//!   every entry up to it (Log Matching),
 //! * each node applies entries in index order without gaps or repeats, and
 //!   no two nodes apply different entries at the same index (State Machine
 //!   Safety),
-//! * a leader holds every entry committed in its term or before (Leader
-//!   Completeness), and
+//! * every entry any node has seen committed is held by every running
+//!   leader of the term it was committed in or a later one, and was held at
+//!   election by every leader of a later term, including leaders that have
+//!   since stepped down or crashed (Leader Completeness, checked against an
+//!   unchanging election-time copy of each leader's log),
+//! * within one incarnation, a running node's entries up to its commit index
+//!   never change, even while the commit index stays put,
+//! * with `check_commit_quorum`, an entry a node newly holds as committed is
+//!   on the disks of a majority at that moment, before the node's own write
+//!   of it lands,
+//! * every entry a node applied is on its disk, also while it is down, so it
+//!   survives a restart,
+//! * once the host has carried out a batch and the node has no write in
+//!   flight, the host has applied exactly up to the node's `lastApplied`,
+//!   and
 //! * a leader's `matchIndex` for a peer never decreases within its term.
+//!
+//! These checks run after every batch of effects, every write that lands or
+//! fails, every crash and every injected [`Fault`].
+//!
+//! `commitIndex` and `lastApplied` are volatile (Figure 2) and so is the
+//! state machine in this model: a restarted node starts both at 0 and
+//! applies its committed entries again from index 1. The in-order apply
+//! check therefore restarts with each incarnation instead of expecting
+//! `lastApplied` to survive a crash; what must survive is the log.
 //!
 //! The simulator's "persisted" state is a map in memory. It stands in for
 //! stable storage only so that the durability contract can be checked and
@@ -30,10 +56,19 @@
 //! default writes complete as soon as they are requested; nodes listed in
 //! `manual_persist` keep their write in flight until the test completes or
 //! fails it.
+//!
+//! [`Chaos`] drives a `Sim` with a seeded, bounded schedule of [`Fault`]s
+//! (message loss, duplication, delay and reordering, partitions, crashes
+//! before and after a write, failing writes, stale timers and write outcomes)
+//! and reports any failure with its seed, step, fault and trace.
 
 #![allow(dead_code)]
 
+use std::any::Any;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use raft_core::{
     AppendEntriesRequest, AppendEntriesResponse, Config, Effect, Error, Event, HardState, LogEntry,
@@ -239,6 +274,8 @@ pub struct Envelope {
     pub message: Message,
     /// Delivery time; only meaningful with a clock.
     pub at: u64,
+    /// Order in which the message was sent; a duplicate keeps it.
+    pub seq: u64,
 }
 
 pub struct Sim {
@@ -267,6 +304,45 @@ pub struct Sim {
     /// matchIndex last seen for (leader, term, peer).
     pub match_seen: BTreeMap<(NodeId, Term, NodeId), LogIndex>,
     pub clock: Option<Clock>,
+    /// Each leader's log as last seen while it led, by term, to check that
+    /// it only grows (Leader Append-Only).
+    pub leader_logs: BTreeMap<Term, (NodeId, Vec<LogEntry>)>,
+    /// Each leader's log as it was when it was first seen leading, by term;
+    /// never updated, and kept after the leader steps down or crashes.
+    pub elected_logs: BTreeMap<Term, (NodeId, Vec<LogEntry>)>,
+    /// Every entry ever written to stable storage, by (term, index).
+    pub entry_ids: BTreeMap<(Term, LogIndex), LogEntry>,
+    /// The entries up to its commit index each running node has held since
+    /// it was booted; they must never change.
+    pub commit_prefix: BTreeMap<NodeId, Vec<LogEntry>>,
+    /// Whether an entry may count as committed only once it is on the disks
+    /// of a majority. Off by default, since some scenarios forge the
+    /// messages that make a node commit.
+    pub check_commit_quorum: bool,
+    /// Indices whose entry in `committed` is new or has a lower term since
+    /// the history of leaders was last checked against it.
+    fresh_commits: BTreeSet<LogIndex>,
+    /// Directed links the network drops (a partition).
+    pub cut: BTreeSet<(NodeId, NodeId)>,
+    /// Incarnation of each node, bumped every time it is (re)built.
+    pub incarnation: BTreeMap<NodeId, u64>,
+    /// Timer tokens the current incarnation has superseded.
+    pub old_timers: BTreeMap<NodeId, Vec<TimerToken>>,
+    /// Tokens of writes the current incarnation has already landed.
+    pub old_writes: BTreeMap<NodeId, Vec<PersistToken>>,
+    /// Timeouts and write outcomes meant for an earlier incarnation, with
+    /// that incarnation; the host must fence them.
+    pub stale: Vec<(NodeId, u64, Event)>,
+    /// How often each kind of fault actually took effect.
+    pub faults: BTreeMap<&'static str, u64>,
+    /// One line per injected fault, with the cluster state after it.
+    pub trace: Vec<String>,
+    /// Sequence number of the next message sent.
+    next_seq: u64,
+    /// Sequence numbers of the messages a node has processed.
+    delivered: BTreeSet<u64>,
+    /// Highest sequence number each node has processed.
+    latest_delivered: BTreeMap<NodeId, u64>,
 }
 
 impl Sim {
@@ -326,6 +402,22 @@ impl Sim {
             committed: BTreeMap::new(),
             match_seen: BTreeMap::new(),
             clock,
+            leader_logs: BTreeMap::new(),
+            elected_logs: BTreeMap::new(),
+            entry_ids: BTreeMap::new(),
+            commit_prefix: BTreeMap::new(),
+            check_commit_quorum: false,
+            fresh_commits: BTreeSet::new(),
+            cut: BTreeSet::new(),
+            incarnation: BTreeMap::new(),
+            old_timers: BTreeMap::new(),
+            old_writes: BTreeMap::new(),
+            stale: Vec::new(),
+            faults: BTreeMap::new(),
+            trace: Vec::new(),
+            next_seq: 0,
+            delivered: BTreeSet::new(),
+            latest_delivered: BTreeMap::new(),
         };
         for &m in &members {
             let (hard_state, log) = state(m);
@@ -338,11 +430,23 @@ impl Sim {
 
     /// (Re)creates a node from its persisted state, as a host does at startup.
     pub fn boot(&mut self, n: NodeId) {
+        // Applied entries were committed and durable, so they survive.
+        let disk = &self.disk_logs[&n];
+        for entry in self.applied.get(&n).into_iter().flatten() {
+            assert_eq!(
+                disk.get(entry.index.get() as usize - 1),
+                Some(entry),
+                "{n}: restarted without entry {} it had applied",
+                entry.index
+            );
+        }
         let config = Config::new(n, self.members.clone()).unwrap();
         let (node, effects) =
             Node::new(config, self.persisted[&n], self.disk_logs[&n].clone()).unwrap();
         self.nodes.insert(n, node);
         self.applied.insert(n, Vec::new());
+        self.commit_prefix.insert(n, Vec::new());
+        *self.incarnation.entry(n).or_insert(0) += 1;
         self.apply(n, effects);
     }
 
@@ -423,6 +527,9 @@ impl Sim {
                     );
                     let previous = self.in_flight.insert(n, (token, hard_state, log));
                     assert_eq!(previous, None, "{n}: two writes in flight");
+                    // Check what the step changed, a commit index above all,
+                    // against the disks as they are before this write lands.
+                    self.check_safety();
                     if !self.manual_persist.contains(&n) {
                         released = self.complete_persist(n.get());
                     }
@@ -483,7 +590,9 @@ impl Sim {
                         to,
                         message,
                         at,
+                        seq: self.next_seq,
                     });
+                    self.next_seq += 1;
                 }
                 Effect::Apply { entry } => {
                     self.assert_durable(n, &entry);
@@ -502,6 +611,7 @@ impl Sim {
                     );
                     if let Some(&previous) = self.timers.get(&n) {
                         assert!(token > previous, "{n}: timer token went backwards");
+                        self.old_timers.entry(n).or_default().push(previous);
                     }
                     self.timers.insert(n, token);
                     if let Some(c) = &mut self.clock {
@@ -517,6 +627,19 @@ impl Sim {
             }
         }
         self.check_safety();
+        // The node counts an entry as applied as soon as it commits it, but
+        // may hold the `Apply` back until a write lands. With no write in
+        // flight it holds nothing, so once the host has executed the whole
+        // batch it must have applied exactly that far.
+        let node = &self.nodes[&n];
+        if !self.in_flight.contains_key(&n) && !node.is_halted() {
+            assert_eq!(
+                self.applied[&n].len() as u64,
+                node.last_applied().get(),
+                "{n}: the host applied fewer or more entries than lastApplied {}",
+                node.last_applied()
+            );
+        }
         released
     }
 
@@ -542,16 +665,27 @@ impl Sim {
         );
         sequence.push(entry.clone());
         let term_now = self.nodes[&n].current_term();
+        self.record_committed(n, &entry, term_now);
+    }
+
+    /// Node `n`, in term `term_now`, holds `entry` as committed: it was
+    /// committed in that term or earlier, and it is the only entry any node
+    /// ever holds as committed at its index.
+    fn record_committed(&mut self, n: NodeId, entry: &LogEntry, term_now: Term) {
+        let fresh = !self.committed.contains_key(&entry.index);
         let (first, committed_by) = self
             .committed
             .entry(entry.index)
             .or_insert((entry.clone(), term_now));
         assert_eq!(
-            *first, entry,
-            "{n}: applied a different entry at {}",
+            first, entry,
+            "{n}: holds a different entry committed at {}",
             entry.index
         );
-        *committed_by = (*committed_by).min(term_now);
+        if fresh || term_now < *committed_by {
+            *committed_by = term_now;
+            self.fresh_commits.insert(entry.index);
+        }
     }
 
     /// Writes node `n`'s in-flight state to "disk", without telling the node.
@@ -561,6 +695,17 @@ impl Sim {
         if let Some(candidate) = hard_state.voted_for {
             self.record_vote(n, hard_state.current_term, candidate);
         }
+        self.old_writes.entry(n).or_default().push(token);
+        for entry in &log.entries {
+            let first = self
+                .entry_ids
+                .entry((entry.term, entry.index))
+                .or_insert_with(|| entry.clone());
+            assert_eq!(
+                first, entry,
+                "{n}: stored a second entry with the term and index of another"
+            );
+        }
         self.persisted.insert(n, hard_state);
         write_log(self.disk_logs.get_mut(&n).unwrap(), &log);
         // Whatever a node persists, it must be able to restart from.
@@ -568,6 +713,7 @@ impl Sim {
         if let Err(e) = Node::new(config, hard_state, self.disk_logs[&n].clone()) {
             panic!("{n}: persisted a state it cannot recover from: {e}");
         }
+        self.check_safety();
         token
     }
 
@@ -595,17 +741,101 @@ impl Sim {
             .unwrap()
             .step(Event::PersistFailed(token));
         assert_eq!(result, Err(Error::Halted));
+        self.check_safety();
         token
     }
 
-    fn check_safety(&mut self) {
+    /// Checks every invariant of the module docs on the current state. Runs
+    /// after every batch of effects, every write that lands or fails, every
+    /// crash and every injected fault.
+    pub fn check_safety(&mut self) {
+        // What a node applied was committed and durable, so its disk keeps
+        // it, also while it is down.
+        for (n, applied) in &self.applied {
+            let disk = &self.disk_logs[n];
+            if let Some(lost) = applied
+                .iter()
+                .find(|e| disk.get(e.index.get() as usize - 1) != Some(e))
+            {
+                panic!("{n}: applied entry {} is not on its disk", lost.index);
+            }
+        }
+
+        // Within an incarnation, a running node's entries up to its commit
+        // index never change, even while the commit index stays put.
+        let mut newly_committed = Vec::new();
         for (&n, node) in &self.nodes {
-            if node.role() != Role::Leader {
+            if self.down.contains(&n) {
+                continue;
+            }
+            let prefix = self.commit_prefix.get_mut(&n).unwrap();
+            let commit = node.commit_index().get() as usize;
+            assert!(
+                commit >= prefix.len(),
+                "{n}: commit index went back from {} to {commit}",
+                prefix.len()
+            );
+            assert!(
+                node.log().starts_with(prefix),
+                "{n}: committed prefix changed at commit index {commit}"
+            );
+            for entry in &node.log()[prefix.len()..commit] {
+                newly_committed.push((n, entry.clone(), node.current_term()));
+            }
+            prefix.extend_from_slice(&node.log()[prefix.len()..commit]);
+        }
+        // A newly committed entry must be on the disks of a majority right
+        // now: nobody counts an entry before it is durable, and once
+        // committed no correct server deletes it, so late acknowledgements
+        // and followers learning the commit later can never fail this.
+        if self.check_commit_quorum {
+            let quorum = self.members.len() / 2 + 1;
+            for (n, entry, t) in &newly_committed {
+                let on_disk = self
+                    .members
+                    .iter()
+                    .filter(|m| {
+                        self.disk_logs[m].get(entry.index.get() as usize - 1) == Some(entry)
+                    })
+                    .count();
+                assert!(
+                    on_disk >= quorum,
+                    "{n}: committed {} in {t} while it is on {on_disk} of {} disks",
+                    entry.index,
+                    self.members.len()
+                );
+            }
+        }
+        // Whatever a running node holds as committed was committed in its
+        // current term or earlier.
+        for (n, entry, t) in newly_committed {
+            self.record_committed(n, &entry, t);
+        }
+
+        let mut newly_elected = Vec::new();
+        for (&n, node) in &self.nodes {
+            // A crashed leader was checked while it ran; its history stays
+            // in `elected_logs`.
+            if node.role() != Role::Leader || self.down.contains(&n) {
                 continue;
             }
             let t = node.current_term();
             let leader = *self.leaders.entry(t).or_insert(n);
             assert_eq!(leader, n, "two leaders in {t}: {leader} and {n}");
+
+            if let Entry::Vacant(first_seen) = self.elected_logs.entry(t) {
+                first_seen.insert((n, node.log().to_vec()));
+                newly_elected.push(t);
+            }
+            let (_, led) = self.leader_logs.entry(t).or_insert((n, Vec::new()));
+            assert!(
+                node.log().starts_with(led),
+                "{n}, leader of {t}: Leader Append-Only violated, log went from {led:?} to {:?}",
+                node.log()
+            );
+            if led.len() != node.log().len() {
+                *led = node.log().to_vec();
+            }
 
             for (index, (entry, committed_by)) in &self.committed {
                 if *committed_by <= t {
@@ -627,15 +857,41 @@ impl Sim {
             }
         }
 
-        let up: Vec<&Node> = self
+        // Leader Completeness over the whole history: every leader of a term
+        // after the one an entry was committed in held it when it was
+        // elected, whether it still leads, stepped down or crashed. An entry
+        // seen committed only later is checked against leaders elected
+        // before that.
+        for index in std::mem::take(&mut self.fresh_commits) {
+            let (entry, by) = &self.committed[&index];
+            for (&t, elected) in self.elected_logs.range((Excluded(*by), Unbounded)) {
+                assert_elected_with(t, elected, entry, *by);
+            }
+        }
+        for t in newly_elected {
+            for (entry, by) in self.committed.values() {
+                if *by < t {
+                    assert_elected_with(t, &self.elected_logs[&t], entry, *by);
+                }
+            }
+        }
+
+        // Running nodes are compared by their logs in memory, crashed ones
+        // by what they left on disk.
+        let logs: Vec<&[LogEntry]> = self
             .nodes
             .iter()
-            .filter(|(n, _)| !self.down.contains(n))
-            .map(|(_, node)| node)
+            .map(|(n, node)| {
+                if self.down.contains(n) {
+                    &self.disk_logs[n][..]
+                } else {
+                    node.log()
+                }
+            })
             .collect();
-        for (i, a) in up.iter().enumerate() {
-            for b in &up[i + 1..] {
-                let (a, b) = (a.log(), b.log());
+        for (i, a) in logs.iter().enumerate() {
+            for b in &logs[i + 1..] {
+                let (a, b) = (*a, *b);
                 // The last index at which both hold the same entry id.
                 let shared = (0..a.len().min(b.len()))
                     .rev()
@@ -656,6 +912,23 @@ impl Sim {
     pub fn deliver(&mut self, envelope: Envelope) {
         if self.down.contains(&envelope.to) {
             return;
+        }
+        if self.cut.contains(&(envelope.from, envelope.to)) {
+            self.count("partition_drop");
+            return;
+        }
+        // Counted only for messages the node actually processes: a second
+        // delivery of the same message, or the first delivery of a message
+        // after the node already processed one sent to it later.
+        if !self.delivered.insert(envelope.seq) {
+            self.count("duplicate");
+        } else {
+            let latest = self.latest_delivered.entry(envelope.to).or_insert(0);
+            let overtaken = envelope.seq < *latest;
+            *latest = (*latest).max(envelope.seq);
+            if overtaken {
+                self.count("reorder");
+            }
         }
         self.step(
             envelope.to,
@@ -700,13 +973,231 @@ impl Sim {
 
     /// Stops node `n`. A write still in flight is lost; use `land_write`
     /// first to model one that reached the disk just before the crash.
+    ///
+    /// Every timeout and write outcome addressed to this incarnation becomes
+    /// stale: it is kept in `stale` so a test can check the host fences it.
     pub fn crash(&mut self, n: u64) {
-        self.down.insert(id(n));
-        self.in_flight.remove(&id(n));
-        self.timers.remove(&id(n));
+        let n = id(n);
+        let incarnation = self.incarnation[&n];
+        let mut stale: Vec<Event> = Vec::new();
+        stale.extend(
+            self.old_timers
+                .remove(&n)
+                .into_iter()
+                .flatten()
+                .map(Event::Timeout),
+        );
+        stale.extend(self.timers.remove(&n).map(Event::Timeout));
+        stale.extend(
+            self.old_writes
+                .remove(&n)
+                .into_iter()
+                .flatten()
+                .map(Event::Persisted),
+        );
+        stale.extend(
+            self.in_flight
+                .remove(&n)
+                .map(|(token, ..)| Event::Persisted(token)),
+        );
+        self.stale
+            .extend(stale.into_iter().map(|e| (n, incarnation, e)));
+        self.down.insert(n);
         if let Some(c) = &mut self.clock {
-            c.deadlines.remove(&id(n));
+            c.deadlines.remove(&n);
         }
+        self.check_safety();
+    }
+
+    /// The host receives `event` (a timeout or a write outcome) for node
+    /// `n`'s incarnation `incarnation`. It reaches the node only if that
+    /// incarnation is the one running; returns whether it did. Only an
+    /// event kept from a newer, running incarnation counts as fenced; one
+    /// for a server that is down has nothing to reach.
+    pub fn host_event(&mut self, n: NodeId, incarnation: u64, event: Event) -> bool {
+        if self.down.contains(&n) {
+            return false;
+        }
+        if self.incarnation[&n] != incarnation {
+            self.count("fenced");
+            return false;
+        }
+        self.step(n, event);
+        true
+    }
+
+    /// Queues `message` as if `from` had sent it to `to`, bypassing the
+    /// checks on what a node sends. Only for tests that need a message no
+    /// correct server would send.
+    pub fn forge(&mut self, from: u64, to: u64, message: Message) {
+        self.queue.push_back(Envelope {
+            from: id(from),
+            to: id(to),
+            message,
+            at: 0,
+            seq: self.next_seq,
+        });
+        self.next_seq += 1;
+    }
+
+    /// Cuts every link between `group` and the other members, both ways.
+    pub fn partition(&mut self, group: &[NodeId]) {
+        for &a in group {
+            for &b in &self.members {
+                if !group.contains(&b) {
+                    self.cut.insert((a, b));
+                    self.cut.insert((b, a));
+                }
+            }
+        }
+    }
+
+    pub fn heal(&mut self) {
+        self.cut.clear();
+    }
+
+    pub fn count(&mut self, kind: &'static str) {
+        *self.faults.entry(kind).or_insert(0) += 1;
+    }
+
+    /// One line per member: role, term, commit index / log length.
+    pub fn digest(&self) -> String {
+        let mut line = Vec::new();
+        for n in &self.members {
+            if self.down.contains(n) {
+                line.push(format!("{n}:down"));
+                continue;
+            }
+            let node = &self.nodes[n];
+            let role = match node.role() {
+                Role::Follower => 'F',
+                Role::Candidate => 'C',
+                Role::Leader => 'L',
+            };
+            line.push(format!(
+                "{n}:{role}{} {}/{}",
+                node.current_term().get(),
+                node.commit_index().get(),
+                node.log().len()
+            ));
+        }
+        line.join(" ")
+    }
+
+    /// Everything about node `n` a stale event must leave unchanged.
+    pub fn observable(&self, n: NodeId) -> impl PartialEq + std::fmt::Debug + use<> {
+        let node = &self.nodes[&n];
+        (
+            node.role(),
+            node.hard_state(),
+            node.durable_hard_state(),
+            node.log().to_vec(),
+            node.durable_log_index(),
+            node.commit_index(),
+            node.last_applied(),
+            node.armed_timer(),
+            node.leader_id(),
+        )
+    }
+
+    /// Carries out one fault or scheduling decision, checks every invariant,
+    /// counts the step and appends it to the trace. Panics if the fault does
+    /// not apply to the current state; [`Chaos`] only chooses applicable
+    /// ones.
+    pub fn inject(&mut self, fault: &Fault) {
+        match *fault {
+            Fault::Deliver => {
+                let envelope = self.queue.pop_front().expect("nothing queued");
+                self.deliver(envelope);
+            }
+            Fault::Reorder(i) => {
+                assert!(i > 0, "reordering the oldest message is plain delivery");
+                let envelope = self.queue.remove(i).expect("no such message");
+                self.deliver(envelope);
+            }
+            Fault::Drop(i) => {
+                self.queue.remove(i).expect("no such message");
+            }
+            Fault::Duplicate(i) => {
+                let copy = self.queue[i].clone();
+                self.queue.push_back(copy);
+            }
+            Fault::Delay => {
+                assert!(self.queue.len() > 1, "nothing to delay it behind");
+                let envelope = self.queue.pop_front().unwrap();
+                self.queue.push_back(envelope);
+            }
+            Fault::Timeout(n) => {
+                self.fire(n);
+            }
+            Fault::Propose(n) => {
+                let command = format!("p{}", self.trace.len());
+                self.propose(n, &command);
+            }
+            Fault::Partition(ref group) => {
+                let group: Vec<NodeId> = group.iter().copied().map(id).collect();
+                self.partition(&group);
+            }
+            Fault::Heal => self.heal(),
+            Fault::Crash(n) => {
+                if self.in_flight.contains_key(&id(n)) {
+                    self.count("crash_before_persist");
+                }
+                self.crash(n);
+            }
+            Fault::CrashAfterPersist(n) => {
+                self.land_write(id(n));
+                self.crash(n);
+            }
+            Fault::Restart(n) => {
+                assert!(self.down.contains(&id(n)), "n{n} is running");
+                self.restart(n);
+            }
+            Fault::PersistOk(n) => {
+                self.complete_persist(n);
+            }
+            Fault::PersistFail(n) => {
+                // The host discards the halted node; it restarts later from
+                // what is on disk.
+                let token = self.fail_persist(n);
+                self.crash(n);
+                let incarnation = self.incarnation[&id(n)];
+                self.stale
+                    .push((id(n), incarnation, Event::PersistFailed(token)));
+            }
+            Fault::StaleTimer(n) => {
+                let token = *self.old_timers[&id(n)].last().expect("no superseded timer");
+                let before = self.observable(id(n));
+                let effects = self.step(id(n), Event::Timeout(token));
+                assert_eq!(effects, [], "n{n}: acted on superseded timer {token:?}");
+                assert_eq!(self.observable(id(n)), before, "n{n}: superseded timer");
+            }
+            Fault::StaleAck(n) => {
+                let token = *self.old_writes[&id(n)].last().expect("no landed write");
+                let before = self.observable(id(n));
+                let node = self.nodes.get_mut(&id(n)).unwrap();
+                for event in [Event::Persisted(token), Event::PersistFailed(token)] {
+                    assert_eq!(
+                        node.step(event.clone()),
+                        Err(Error::UnexpectedPersistResult),
+                        "n{n}: accepted {event:?} for a write already landed"
+                    );
+                }
+                assert_eq!(self.observable(id(n)), before, "n{n}: stale write outcome");
+            }
+            Fault::Fenced(i) => {
+                let (n, incarnation, event) = self.stale.remove(i);
+                let delivered = self.host_event(n, incarnation, event);
+                assert!(
+                    !delivered,
+                    "{n}: delivered an event of an earlier incarnation"
+                );
+            }
+        }
+        self.check_safety();
+        self.count(fault.kind());
+        let line = format!("{:>4} {fault:?} | {}", self.trace.len(), self.digest());
+        self.trace.push(line);
     }
 
     pub fn restart(&mut self, n: u64) {
@@ -787,5 +1278,374 @@ impl Sim {
 
     pub fn now(&self) -> u64 {
         self.clock.as_ref().unwrap().now
+    }
+}
+
+/// One step of a fault-injecting schedule. Servers are named by number and
+/// messages by their position in the queue, so a trace reads on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    /// Deliver the oldest queued message.
+    Deliver,
+    /// Deliver the message at this position ahead of older ones.
+    Reorder(usize),
+    /// Lose the message at this position.
+    Drop(usize),
+    /// Queue a second copy of the message at this position.
+    Duplicate(usize),
+    /// Move the oldest message behind every other one.
+    Delay,
+    /// Fire the server's armed timer.
+    Timeout(u64),
+    /// A client hands a command to the server, which leads.
+    Propose(u64),
+    /// Cut every link between these servers and the rest.
+    Partition(Vec<u64>),
+    Heal,
+    /// The server stops; a write in flight is lost.
+    Crash(u64),
+    /// The write in flight lands, then the server stops.
+    CrashAfterPersist(u64),
+    /// The server is rebuilt from what is on disk.
+    Restart(u64),
+    PersistOk(u64),
+    /// The write in flight fails; the host discards the halted server.
+    PersistFail(u64),
+    /// The server gets the timeout of a timer it has since re-armed.
+    StaleTimer(u64),
+    /// The server gets the outcome of a write it already completed.
+    StaleAck(u64),
+    /// A timeout or write outcome of an earlier incarnation (index into
+    /// `Sim::stale`) reaches the host, which must fence it.
+    Fenced(usize),
+}
+
+impl Fault {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Fault::Deliver => "deliver",
+            Fault::Reorder(_) => "reorder_step",
+            Fault::Drop(_) => "drop",
+            Fault::Duplicate(_) => "duplicate_queued",
+            Fault::Delay => "delay",
+            Fault::Timeout(_) => "timeout",
+            Fault::Propose(_) => "propose",
+            Fault::Partition(_) => "partition",
+            Fault::Heal => "heal",
+            Fault::Crash(_) => "crash",
+            Fault::CrashAfterPersist(_) => "crash_after_persist",
+            Fault::Restart(_) => "restart",
+            Fault::PersistOk(_) => "persist_ok",
+            Fault::PersistFail(_) => "persist_fail",
+            Fault::StaleTimer(_) => "stale_timer",
+            Fault::StaleAck(_) => "stale_ack",
+            Fault::Fenced(_) => "fenced_event",
+        }
+    }
+}
+
+/// Every counter a long enough chaos run must have seen move: one per kind
+/// of step, plus what took effect at delivery (`duplicate`: a message
+/// processed a second time; `reorder`: a message first processed after one
+/// sent later to the same node; `partition_drop`) and at the host (`fenced`: an
+/// event of an earlier incarnation dropped while a newer one runs).
+pub const FAULT_KINDS: [&str; 22] = [
+    "deliver",
+    "reorder_step",
+    "reorder",
+    "drop",
+    "duplicate_queued",
+    "duplicate",
+    "delay",
+    "timeout",
+    "propose",
+    "partition",
+    "partition_drop",
+    "heal",
+    "crash",
+    "crash_before_persist",
+    "crash_after_persist",
+    "restart",
+    "persist_ok",
+    "persist_fail",
+    "stale_timer",
+    "stale_ack",
+    "fenced_event",
+    "fenced",
+];
+
+/// Steps of the random phase of every chaos run, so that a seed names one
+/// run exactly.
+pub const CHAOS_STEPS: usize = 400;
+
+/// A bounded, seeded schedule of faults over a [`Sim`] whose writes all wait
+/// for the schedule. The same seed and size always give the same trace: the
+/// only source of choice is the seeded [`Rng`] and every collection it
+/// draws from is ordered.
+///
+/// Every newly committed entry must be on the disks of a majority.
+pub struct Chaos {
+    pub sim: Sim,
+    pub seed: u64,
+    pub size: u64,
+    rng: Rng,
+    /// The test that scripts the faults, if they are not drawn from `seed`.
+    scenario: Option<&'static str>,
+}
+
+impl Chaos {
+    pub fn new(size: u64, seed: u64) -> Self {
+        let mut sim = Sim::new(size);
+        sim.manual_persist = sim.members.iter().copied().collect();
+        sim.check_commit_quorum = true;
+        Chaos {
+            sim,
+            seed,
+            size,
+            rng: Rng(seed),
+            scenario: None,
+        }
+    }
+
+    /// A cluster for the hand-written scenario `test`: faults come only
+    /// from [`Chaos::apply`] and writes complete at once unless the test
+    /// lists the node in `manual_persist`.
+    pub fn scripted(size: u64, test: &'static str) -> Self {
+        let mut chaos = Chaos::new(size, 0);
+        chaos.sim.manual_persist.clear();
+        chaos.scenario = Some(test);
+        chaos
+    }
+
+    /// Applies `fault`; if any check fails, panics with the seed, step,
+    /// fault, a replay command and the end of the trace.
+    pub fn apply(&mut self, fault: Fault) {
+        let sim = &mut self.sim;
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| sim.inject(&fault))) {
+            self.fail(&fault, &panic_message(&*payload));
+        }
+    }
+
+    /// Panics with `message` and everything needed to replay the run.
+    pub fn fail(&self, fault: &Fault, message: &str) -> ! {
+        let trace = &self.sim.trace;
+        let tail = trace[trace.len().saturating_sub(40)..].join("\n");
+        let (run, replay) = match self.scenario {
+            Some(test) => (
+                format!("manual scenario {test}"),
+                format!("cargo test -p raft-core --test faults {test} -- --exact"),
+            ),
+            None => (
+                format!("seed {}", self.seed),
+                format!(
+                    "RAFT_SEED={} RAFT_SIZE={} cargo test -p raft-core --test faults replay -- --nocapture",
+                    self.seed, self.size
+                ),
+            ),
+        };
+        panic!(
+            "{run}, size {size}, step {step}, fault {fault:?}: {message}\n\
+             replay: {replay}\n\
+             last {shown} of {total} steps:\n{tail}",
+            size = self.size,
+            step = trace.len(),
+            shown = trace.len().min(40),
+            total = trace.len(),
+        )
+    }
+
+    /// Runs `steps` scheduling decisions; a step whose drawn fault does not
+    /// apply to the current state does nothing.
+    pub fn run(&mut self, steps: usize) {
+        for _ in 0..steps {
+            if let Some(fault) = self.choose() {
+                self.apply(fault);
+            }
+        }
+    }
+
+    fn up(&self) -> Vec<u64> {
+        let sim = &self.sim;
+        sim.members
+            .iter()
+            .filter(|n| !sim.down.contains(n))
+            .map(|n| n.get())
+            .collect()
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> Option<T> {
+        (!from.is_empty()).then(|| from[self.rng.index(from.len())])
+    }
+
+    /// Draws the next fault.
+    fn choose(&mut self) -> Option<Fault> {
+        let queued = self.sim.queue.len();
+        let up = self.up();
+        match self.rng.next() % 32 {
+            0..=9 if queued > 0 => Some(Fault::Deliver),
+            10 if queued > 1 => Some(Fault::Reorder(1 + self.rng.index(queued - 1))),
+            11 if queued > 0 => Some(Fault::Drop(self.rng.index(queued))),
+            12 if queued > 0 => Some(Fault::Duplicate(self.rng.index(queued))),
+            13 if queued > 1 => Some(Fault::Delay),
+            14..=16 => {
+                let armed: Vec<u64> = up
+                    .into_iter()
+                    .filter(|&n| self.sim.timers.contains_key(&id(n)))
+                    .collect();
+                self.pick(&armed).map(Fault::Timeout)
+            }
+            17..=19 => {
+                let leaders: Vec<u64> = self.sim.leaders_up().iter().map(|n| n.get()).collect();
+                self.pick(&leaders).map(Fault::Propose)
+            }
+            20 if self.sim.cut.is_empty() => {
+                let k = self.rng.range(1, self.size - 1);
+                let offset = self.rng.next();
+                let group = (0..k).map(|j| (offset + j) % self.size + 1).collect();
+                Some(Fault::Partition(group))
+            }
+            20 => Some(Fault::Heal),
+            21 => {
+                let n = self.rng.range(1, self.size);
+                Some(if self.sim.down.contains(&id(n)) {
+                    Fault::Restart(n)
+                } else if self.sim.in_flight.contains_key(&id(n)) && self.rng.next() % 2 == 0 {
+                    Fault::CrashAfterPersist(n)
+                } else {
+                    Fault::Crash(n)
+                })
+            }
+            22..=26 => {
+                let writing: Vec<u64> = self.sim.in_flight.keys().map(|n| n.get()).collect();
+                let n = self.pick(&writing)?;
+                Some(if self.rng.next() % 16 == 0 {
+                    Fault::PersistFail(n)
+                } else {
+                    Fault::PersistOk(n)
+                })
+            }
+            27 => {
+                let with_old: Vec<u64> = up
+                    .into_iter()
+                    .filter(|&n| {
+                        self.sim
+                            .old_timers
+                            .get(&id(n))
+                            .is_some_and(|t| !t.is_empty())
+                    })
+                    .collect();
+                self.pick(&with_old).map(Fault::StaleTimer)
+            }
+            28 => {
+                let with_old: Vec<u64> = up
+                    .into_iter()
+                    .filter(|&n| {
+                        self.sim
+                            .old_writes
+                            .get(&id(n))
+                            .is_some_and(|w| !w.is_empty())
+                    })
+                    .collect();
+                self.pick(&with_old).map(Fault::StaleAck)
+            }
+            29 if !self.sim.stale.is_empty() => {
+                Some(Fault::Fenced(self.rng.index(self.sim.stale.len())))
+            }
+            _ => None,
+        }
+    }
+
+    /// Delivers every queued message, oldest first.
+    pub fn drain(&mut self) {
+        for _ in 0..100_000 {
+            if self.sim.queue.is_empty() {
+                return;
+            }
+            self.apply(Fault::Deliver);
+        }
+        self.fail(&Fault::Deliver, "messages never stopped flowing");
+    }
+
+    /// Stops injecting faults: heals the network, restarts every crashed
+    /// server and lets every write land. Then a leader must emerge and one
+    /// more proposal must bring every server to the same log, fully
+    /// committed and applied, that keeps every entry ever committed.
+    /// Returns that leader.
+    pub fn settle(&mut self) -> NodeId {
+        if !self.sim.cut.is_empty() {
+            self.apply(Fault::Heal);
+        }
+        self.sim.manual_persist.clear();
+        for n in self.sim.down.clone() {
+            self.apply(Fault::Restart(n.get()));
+        }
+        for n in self.sim.in_flight.keys().copied().collect::<Vec<_>>() {
+            self.apply(Fault::PersistOk(n.get()));
+        }
+        self.drain();
+        for attempt in 0..20 {
+            if self.sim.agreed_leader().is_some() {
+                break;
+            }
+            // A current leader just sends heartbeats. Otherwise servers
+            // take turns, since one with a stale log cannot win.
+            let n = self
+                .sim
+                .leaders_up()
+                .first()
+                .map_or(attempt % self.size + 1, |l| l.get());
+            self.apply(Fault::Timeout(n));
+            self.drain();
+        }
+        let Some(leader) = self.sim.agreed_leader() else {
+            self.fail(&Fault::Heal, "no leader after the faults stopped");
+        };
+
+        self.apply(Fault::Propose(leader.get()));
+        for _ in 0..3 {
+            self.apply(Fault::Timeout(leader.get()));
+            self.drain();
+        }
+        let expected = self.sim.nodes[&leader].log().to_vec();
+        for (index, (entry, _)) in &self.sim.committed {
+            if expected.get(index.get() as usize - 1) != Some(entry) {
+                self.fail(&Fault::Heal, &format!("lost committed entry {index}"));
+            }
+        }
+        for &n in &self.sim.members {
+            let node = &self.sim.nodes[&n];
+            let converged = node.log() == expected
+                && node.commit_index().get() == expected.len() as u64
+                && self.sim.applied[&n] == expected;
+            if !converged {
+                self.fail(
+                    &Fault::Heal,
+                    &format!("{n} did not converge on {leader}'s log"),
+                );
+            }
+        }
+        leader
+    }
+}
+
+/// The leader elected in term `t` with log `elected.1` held `entry`,
+/// committed in term `by` or earlier.
+fn assert_elected_with(t: Term, elected: &(NodeId, Vec<LogEntry>), entry: &LogEntry, by: Term) {
+    let (leader, log) = elected;
+    assert_eq!(
+        log.get(entry.index.get() as usize - 1),
+        Some(entry),
+        "{leader} was elected leader of {t} without entry {} committed in {by}",
+        entry.index
+    );
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else {
+        "non-string panic".to_string()
     }
 }
