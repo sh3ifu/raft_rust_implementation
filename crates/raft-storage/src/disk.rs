@@ -1,10 +1,10 @@
-//! The state file and the write protocol.
+//! The state file, the write protocol and the recovery barrier.
 
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use raft_core::{Config, Effect, Event, HardState, LogEntry, LogWrite, Node, NodeId};
+use raft_core::{Config, Effect, Event, HardState, LogEntry, LogId, LogWrite, Node, NodeId, Term};
 
 use crate::error::StorageError;
 use crate::format::{self, Stored};
@@ -15,11 +15,11 @@ pub const STATE_FILE: &str = "raft-state";
 /// Name of the file a new state is written to before it replaces the old one.
 pub const TEMP_FILE: &str = "raft-state.tmp";
 
-/// A point in the write protocol, in order. A [`FaultHook`] is called right
-/// after each one is reached.
+/// A step of a write, of initialization or of recovery. A [`FaultHook`] is
+/// called right after each one is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage {
-    /// Nothing has been written yet.
+    /// A write has started; nothing has been written yet.
     Start,
     /// The first half of the temporary file is written.
     TempPartial,
@@ -33,11 +33,19 @@ pub enum Stage {
     /// The directory is synced: the write is durable and about to be
     /// reported as successful.
     DirSynced,
+    /// The directory holding the data directory is synced, so the data
+    /// directory's own entry is durable (by `init` and by recovery).
+    ParentSynced,
+    /// Recovery read the state file and synced it.
+    OpenFileSynced,
+    /// Recovery synced the data directory, so the state file's name is
+    /// durable.
+    OpenDirSynced,
 }
 
 impl Stage {
-    /// Every stage, in the order a write reaches them.
-    pub const ALL: [Stage; 6] = [
+    /// The stages of a write, in order.
+    pub const WRITE: [Stage; 6] = [
         Stage::Start,
         Stage::TempPartial,
         Stage::TempWritten,
@@ -45,12 +53,20 @@ impl Stage {
         Stage::Renamed,
         Stage::DirSynced,
     ];
+
+    /// The barrier recovery passes before it returns a state, in order.
+    pub const RECOVER: [Stage; 3] = [
+        Stage::OpenFileSynced,
+        Stage::OpenDirSynced,
+        Stage::ParentSynced,
+    ];
 }
 
-/// Test instrumentation: called at every [`Stage`] of every write. Returning
-/// an error fails the write at that point, as if the step had failed; the
-/// hook may also end the process to simulate a crash there.
-pub type FaultHook = Box<dyn FnMut(Stage) -> io::Result<()> + Send>;
+/// Test instrumentation: called with each [`Stage`] reached and the file or
+/// directory it concerns. Returning an error fails the operation at that
+/// point, as if the step had failed; the hook may also end the process to
+/// simulate a crash there.
+pub type FaultHook = Box<dyn FnMut(Stage, &Path) -> io::Result<()> + Send>;
 
 /// The durable state of one node in a directory of its own.
 ///
@@ -58,14 +74,25 @@ pub type FaultHook = Box<dyn FnMut(Stage) -> io::Result<()> + Send>;
 /// and the whole log. A write builds the new file under
 /// [`TEMP_FILE`], syncs it, renames it over the state file and syncs the
 /// directory, so the state file is always either the old or the new
-/// complete state. A temporary file is never read.
+/// complete state. A temporary file is never read; a stale one is removed
+/// (not followed, if it is a link) before the next write creates it anew.
 ///
 /// After a failed write the storage is poisoned: the rename may or may not
 /// have happened, so it no longer knows what is on disk and refuses further
 /// writes. The host must discard it together with its node and call
 /// [`recover`](DiskStorage::recover) again.
 ///
-/// Only one process may use a directory at a time.
+/// A crash or failure after the rename leaves a state file that a reader
+/// can see but that might not survive a power loss. So before
+/// [`open`](DiskStorage::open) or [`recover`](DiskStorage::recover) returns
+/// a state, it syncs the state file, the data directory and the directory
+/// that holds it, and fails if any of them cannot be synced. A node never
+/// acts on a state that is not durable.
+///
+/// Only Unix is supported: elsewhere the standard library cannot sync a
+/// directory, so every constructor fails with
+/// [`StorageError::Unsupported`]. Only one process may use a directory at a
+/// time.
 pub struct DiskStorage {
     dir: PathBuf,
     id: NodeId,
@@ -89,17 +116,50 @@ impl std::fmt::Debug for DiskStorage {
 }
 
 impl DiskStorage {
-    /// Sets up the directory of a brand new server `id`, creating it if
-    /// needed, and durably stores the initial state: term 0, no vote, an
-    /// empty log.
+    /// Sets up the directory of a brand new server `id` and durably stores
+    /// the initial state: term 0, no vote, an empty log.
     ///
-    /// Fails with [`StorageError::AlreadyInitialized`] if the directory
-    /// holds a state file or a temporary file. A temporary file without a
-    /// state file is either an interrupted `init` or a store whose state file
-    /// was lost; the two cannot be told apart, so an operator has to decide.
+    /// The directory is created if needed, but the directory that holds it
+    /// must already exist ([`StorageError::MissingParent`] otherwise); it is
+    /// synced so the data directory's entry is durable before any state is
+    /// written into it. Fails with [`StorageError::AlreadyInitialized`] if
+    /// the directory holds a state file or a temporary file. A temporary file
+    /// without a state file is either an interrupted `init` or a store whose
+    /// state file was lost; the two cannot be told apart, so an operator has
+    /// to decide.
     pub fn init(dir: impl AsRef<Path>, id: NodeId) -> Result<Self, StorageError> {
+        Self::init_with(dir, id, None)
+    }
+
+    /// [`init`](Self::init), calling `hook` at every stage of it and of later
+    /// writes.
+    pub fn init_with(
+        dir: impl AsRef<Path>,
+        id: NodeId,
+        hook: Option<FaultHook>,
+    ) -> Result<Self, StorageError> {
+        check_platform()?;
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir).map_err(io_error("create directory", &dir))?;
+        match fs::metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                let source = io::Error::from(io::ErrorKind::NotADirectory);
+                return Err(io_error("use as data directory", &dir)(source));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A relative name of one component lives in the current
+                // directory.
+                let parent = match dir.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                if !fs::metadata(parent).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(StorageError::MissingParent(parent.to_path_buf()));
+                }
+                fs::create_dir(&dir).map_err(io_error("create directory", &dir))?;
+            }
+            Err(e) => return Err(io_error("inspect", &dir)(e)),
+        }
         for name in [STATE_FILE, TEMP_FILE] {
             let path = dir.join(name);
             match fs::symlink_metadata(&path) {
@@ -115,45 +175,65 @@ impl DiskStorage {
             log: Vec::new(),
             poisoned: false,
             last_error: None,
-            hook: None,
+            hook,
         };
+        storage.sync_parent()?;
         storage.install(Stored {
             id,
             state: HardState::default(),
             log: Vec::new(),
         })?;
-        // Make the directory's own entry durable in case it was just created.
-        if let Some(parent) = storage.dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            sync_dir(parent)?;
-        }
         Ok(storage)
     }
 
-    /// Opens the state of an initialized directory.
+    /// Opens the state of an initialized directory and makes it durable.
     ///
     /// Never creates a state: a missing state file is
-    /// [`StorageError::Missing`], and a file that is truncated, corrupt or of
-    /// an unknown format is rejected with the corresponding error.
+    /// [`StorageError::Missing`], and a file that is truncated, corrupt, of
+    /// an unknown format or not a valid Raft state is rejected with the
+    /// corresponding error. The state is returned only after the state file,
+    /// the data directory and its parent are synced; a failed sync is an
+    /// error.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_with(dir, None)
+    }
+
+    /// [`open`](Self::open), calling `hook` at every stage of the recovery
+    /// barrier and of later writes.
+    pub fn open_with(dir: impl AsRef<Path>, hook: Option<FaultHook>) -> Result<Self, StorageError> {
+        check_platform()?;
         let dir = dir.as_ref().to_path_buf();
         let path = dir.join(STATE_FILE);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(StorageError::Missing(path));
             }
-            Err(e) => return Err(io_error("read", &path)(e)),
+            Err(e) => return Err(io_error("open", &path)(e)),
         };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(io_error("read", &path))?;
         let stored = format::decode(&bytes)?;
-        Ok(Self {
+        validate(stored.state, &stored.log)?;
+
+        let mut storage = Self {
             dir,
             id: stored.id,
             state: stored.state,
             log: stored.log,
             poisoned: false,
             last_error: None,
-            hook: None,
-        })
+            hook,
+        };
+        // The file may have been renamed into place by a write that crashed
+        // or failed before syncing the directory.
+        file.sync_all().map_err(io_error("sync", &path))?;
+        storage.reach(Stage::OpenFileSynced, &path)?;
+        sync_dir(&storage.dir)?;
+        storage.reach(Stage::OpenDirSynced, &storage.dir.clone())?;
+        storage.sync_parent()?;
+        Ok(storage)
     }
 
     /// Opens the state in `dir` and starts a [`Node`] on it.
@@ -166,7 +246,17 @@ impl DiskStorage {
         dir: impl AsRef<Path>,
         config: Config,
     ) -> Result<(Self, Node, Vec<Effect>), StorageError> {
-        let storage = Self::open(dir)?;
+        Self::recover_with(dir, config, None)
+    }
+
+    /// [`recover`](Self::recover), calling `hook` at every stage of the
+    /// recovery barrier and of later writes.
+    pub fn recover_with(
+        dir: impl AsRef<Path>,
+        config: Config,
+        hook: Option<FaultHook>,
+    ) -> Result<(Self, Node, Vec<Effect>), StorageError> {
+        let storage = Self::open_with(dir, hook)?;
         if storage.id != config.id() {
             return Err(StorageError::WrongNode {
                 expected: config.id(),
@@ -234,7 +324,8 @@ impl DiskStorage {
 
     /// Durably replaces the hard state with `state` and applies `write` to
     /// the log, all at once. Returns only once the new state is durable; on
-    /// any error the storage is poisoned.
+    /// any error the storage is poisoned. A resulting state that is not a
+    /// valid Raft state is refused before anything is written.
     pub fn persist(&mut self, state: HardState, write: &LogWrite) -> Result<(), StorageError> {
         if self.poisoned {
             return Err(StorageError::Poisoned);
@@ -258,6 +349,7 @@ impl DiskStorage {
         }
         let mut log = self.log[..keep].to_vec();
         log.extend_from_slice(&write.entries);
+        validate(state, &log)?;
         self.install(Stored {
             id: self.id,
             state,
@@ -265,7 +357,7 @@ impl DiskStorage {
         })
     }
 
-    /// Writes `stored` to the temporary file and renames it over the state
+    /// Writes `stored` to a new temporary file and renames it over the state
     /// file, syncing both; updates the in-memory copy only on success.
     fn install(&mut self, stored: Stored) -> Result<(), StorageError> {
         let bytes = format::encode(&stored);
@@ -273,7 +365,19 @@ impl DiskStorage {
         let temp = self.dir.join(TEMP_FILE);
 
         self.reach(Stage::Start, &temp)?;
-        let mut file = File::create(&temp).map_err(io_error("create", &temp))?;
+        // A stale temporary file may be a link to another file, even to the
+        // state file itself; writing through it would damage that file.
+        // Remove the name, then create a fresh file that cannot be a link.
+        match fs::remove_file(&temp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error("remove stale", &temp)(e)),
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(io_error("create", &temp))?;
         let (first, rest) = bytes.split_at(bytes.len() / 2);
         file.write_all(first).map_err(io_error("write", &temp))?;
         self.reach(Stage::TempPartial, &temp)?;
@@ -285,24 +389,68 @@ impl DiskStorage {
         fs::rename(&temp, &path).map_err(io_error("rename", &temp))?;
         self.reach(Stage::Renamed, &path)?;
         sync_dir(&self.dir)?;
-        self.reach(Stage::DirSynced, &path)?;
+        self.reach(Stage::DirSynced, &self.dir.clone())?;
 
         self.state = stored.state;
         self.log = stored.log;
         Ok(())
     }
 
+    /// Syncs the directory that holds the data directory's entry, found by
+    /// resolving the data directory's real path.
+    fn sync_parent(&mut self) -> Result<(), StorageError> {
+        let real = fs::canonicalize(&self.dir).map_err(io_error("resolve", &self.dir))?;
+        let parent = real.parent().map_or(real.clone(), Path::to_path_buf);
+        sync_dir(&parent)?;
+        self.reach(Stage::ParentSynced, &parent)
+    }
+
     fn reach(&mut self, stage: Stage, path: &Path) -> Result<(), StorageError> {
         match self.hook.as_mut() {
-            Some(hook) => hook(stage).map_err(io_error("injected fault", path)),
+            Some(hook) => hook(stage, path).map_err(io_error("injected fault", path)),
             None => Ok(()),
         }
     }
 }
 
+/// Refuses a hard state and log that [`Node::new`] would refuse for any
+/// cluster: indices must run 1, 2, 3, …, terms must be non-zero and never
+/// decrease, and the last term must not be ahead of the current term.
+fn validate(state: HardState, log: &[LogEntry]) -> Result<(), StorageError> {
+    let mut prev = LogId::ZERO;
+    for entry in log {
+        let follows = prev.index.get().checked_add(1) == Some(entry.index.get())
+            && entry.term != Term::ZERO
+            && entry.term >= prev.term;
+        if !follows {
+            return Err(StorageError::Rejected(raft_core::Error::MalformedLog(
+                entry.index,
+            )));
+        }
+        prev = LogId::new(entry.term, entry.index);
+    }
+    if prev.term > state.current_term {
+        return Err(StorageError::Rejected(raft_core::Error::LastLogTermAhead {
+            last_log_term: prev.term,
+            current_term: state.current_term,
+        }));
+    }
+    Ok(())
+}
+
 fn io_error(op: &'static str, path: &Path) -> impl FnOnce(io::Error) -> StorageError {
     let path = path.to_path_buf();
     move |source| StorageError::Io { op, path, source }
+}
+
+/// Unix only: elsewhere [`sync_dir`] has no implementation that makes a
+/// rename durable.
+fn check_platform() -> Result<(), StorageError> {
+    if cfg!(unix) {
+        Ok(())
+    } else {
+        Err(StorageError::Unsupported)
+    }
 }
 
 /// Makes renames and new entries in `dir` durable.
@@ -313,9 +461,9 @@ fn sync_dir(dir: &Path) -> Result<(), StorageError> {
         .map_err(io_error("sync directory", dir))
 }
 
-/// The standard library cannot open a directory on Windows; NTFS journals
-/// the rename itself.
+/// The standard library cannot open a directory to sync it here, so no write
+/// could be acknowledged; [`check_platform`] stops every constructor first.
 #[cfg(not(unix))]
 fn sync_dir(_dir: &Path) -> Result<(), StorageError> {
-    Ok(())
+    Err(StorageError::Unsupported)
 }

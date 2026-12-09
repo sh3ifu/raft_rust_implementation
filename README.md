@@ -114,9 +114,9 @@ core is unchanged.
 
 | Step | Core | Storage |
 |------|------|---------|
-| Fresh server | `Node::new(config, HardState::default(), [])` | `DiskStorage::init(dir, id)` durably writes that empty state; refuses a directory that already holds a state or temporary file |
-| Restart | `Node::new(config, state, log)` validates the recovered state | `DiskStorage::recover(dir, config)` reads and checks the file, then calls `Node::new`; a missing, truncated, corrupt or foreign file is a typed error, never a fresh start |
-| Write requested | `step` returns a lone `Persist { token, state, log }`; every dependent effect is held | `execute` writes the whole new state to `raft-state.tmp`, `fsync`s it, renames it over `raft-state` and `fsync`s the directory |
+| Fresh server | `Node::new(config, HardState::default(), [])` | `DiskStorage::init(dir, id)` requires the parent directory to exist, creates `dir` if needed, `fsync`s the parent, then durably writes that empty state; refuses a directory that already holds a state or temporary file |
+| Restart | `Node::new(config, state, log)` validates the recovered state | `DiskStorage::recover(dir, config)` reads and checks the file, then `fsync`s it, the data directory and its parent (the recovery barrier) and only then calls `Node::new`; a missing, truncated, corrupt, invalid or foreign file, or a failed barrier, is a typed error, never a fresh start |
+| Write requested | `step` returns a lone `Persist { token, state, log }`; every dependent effect is held | `execute` refuses a resulting state `Node::new` could not start from, removes any stale `raft-state.tmp` (a link is removed, never followed), creates it anew, writes the whole new state, `fsync`s it, renames it over `raft-state` and `fsync`s the directory |
 | Write durable | `Persisted(token)` moves `durable`, releases held effects (or asks for the next write) | returned only after the directory `fsync` succeeded |
 | Write failed | `PersistFailed(token)`: node drops held effects and halts | returned on any error; the storage is poisoned and refuses further writes, the host rebuilds both with `DiskStorage::recover` |
 
@@ -132,23 +132,29 @@ A deterministic trace for follower `n1` of `{n1, n2, n3}` at term 4, no vote, lo
 | 2 | part of the temporary file written | old, torn `.tmp` ignored | (4, none) | no |
 | 3 | temporary file written, not `fsync`ed | old, `.tmp` ignored | (4, none) | no |
 | 4 | temporary file `fsync`ed, not renamed | old, `.tmp` ignored | (4, none) | no |
-| 5 | renamed, directory not `fsync`ed | new | (5, n2) | no |
+| 5 | renamed, directory not `fsync`ed | new; the recovery barrier makes it durable before the node starts | (5, n2) | no |
 | 6 | directory `fsync`ed, `Persisted` not yet delivered | new | (5, n2) | no |
 | 7 | after `Persisted`: vote released and sent | new | (5, n2) | yes |
 
 Up to point 4 the old state is complete and nothing depending on the new one left the node; at
 points 5 and 6 the new state is complete and nothing has been sent yet, so either is safe; from
 point 7 on the new state must survive, and does, because `Persisted` is only issued after point 6.
-A recovered node at (5, n2) may repeat its vote for `n2` but refuses `n3` in term 5. The same
+A write that *fails* at point 5 or 6 (say the directory `fsync` errors) leaves the same visible
+but possibly not durable file; the node halts, and the rebuilt one is only returned once the
+recovery barrier succeeded, so it never acts on (5, n2) before that state is durable. A recovered
+node at (5, n2) may repeat its vote for `n2` but refuses `n3` in term 5. The same
 points apply to a log write: an `AppendEntries` success leaves the node only after point 6, so a
 recovered log always holds every entry the node acknowledged.
 
 The `crash` tests in `crates/raft-storage/tests/crash.rs` run a child process through five writes
 (votes, appends, a conflicting truncation) and abort it with `std::process::abort` at each point
-of each write, then check the recovered state is exactly the old or the new complete state
-expected at that point, that every vote and append success the child sent is covered, and that
-the recovered node refuses a second vote in the same term. Another test kills a child that
-keeps appending at an arbitrary moment with `SIGKILL` (`TerminateProcess` on Windows).
+of each write and after the acknowledgement. The child prints a marker naming the point just
+before it aborts; the parent checks the marker and that the child died of `SIGABRT`, then that
+the recovered state is exactly the old or the new complete state expected at that point, that
+every vote and append success the child sent is covered, and that the recovered node refuses a
+second vote in the same term. A negative control shows these checks reject a crash at a
+neighbouring point and a child that never crashed. Another test kills a child that keeps
+appending at an arbitrary moment with `SIGKILL`.
 
 ### File system assumptions and limits
 
@@ -156,13 +162,20 @@ keeps appending at an arbitrary moment with `SIGKILL` (`TerminateProcess` on Win
 - `rename` within a directory atomically replaces the target, and a file `fsync` followed by a
   directory `fsync` makes both its contents and the rename durable (POSIX file systems such as
   ext4, XFS, APFS). Rust's `sync_all` uses `F_FULLFSYNC` on macOS, which also flushes the drive
-  cache. On Windows directories cannot be `fsync`ed through the standard library, so the rename
-  relies on NTFS metadata journaling.
+  cache.
+- **Unix only.** Elsewhere (Windows) the standard library cannot `fsync` a directory, so no
+  rename could be acknowledged as durable; `init`, `open` and `recover` return
+  `StorageError::Unsupported` there, and the file-system tests run only on Unix.
+- The data directory's parent must already exist and be durable; `init` never creates
+  ancestors. If the data directory path is itself a symbolic link, the link's own entry is
+  not synced, only the real directory and its real parent.
 - The format is versioned (magic, version, node id, length, CRC-32C). Every write rewrites the
   whole log, which is linear in its size; compaction (v0.7) will bound it.
 - **What the tests prove:** process crashes and kills at every step of the write protocol, on
   the local file system, never lose an acknowledged write or leave an unreadable state, and
-  injected or real I/O errors fail closed. **What they do not prove:** behaviour on power
+  injected or real I/O errors fail closed. Failures of `fsync` and of the recovery barrier are
+  injected after the real call, since a real `fsync` failure cannot be provoked portably.
+  **What they do not prove:** behaviour on power
   loss, a lying drive cache, kernel crashes, or file systems that break the assumptions above
   (some network file systems); those need fault-injecting block devices or real power cuts.
   After a process crash at point 5 the rename is visible; after power loss it might not be,

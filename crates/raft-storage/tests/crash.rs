@@ -1,14 +1,20 @@
 //! Real process crashes. The tests re-run this test binary as a child that
 //! drives node `n1` through its storage and dies abruptly: `abort` at a
-//! chosen point of a chosen write, or `SIGKILL` (`TerminateProcess` on
-//! Windows) at an arbitrary moment. The child records every vote and append
-//! success it releases to a `sent` file before going on, as a real server
-//! would send them. The parent then recovers the directory and checks it.
+//! chosen point of a chosen write, or `SIGKILL` at an arbitrary moment.
+//! The child records every vote and append success it releases to a `sent`
+//! file before going on, as a real server would send them. Right before an
+//! abort it prints a `CRASH-AT` marker naming the point, so the parent can
+//! check the child died where it was asked to, and of the expected signal.
+//! The parent then recovers the directory and checks it. Unix only, like
+//! the storage itself.
+
+#![cfg(unix)]
 
 mod common;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -21,6 +27,11 @@ const DIR: &str = "RAFT_CRASH_DIR";
 const MODE: &str = "RAFT_CRASH_MODE";
 /// Writes that keep appending in `forever` mode before the child gives up.
 const FOREVER_LIMIT: u64 = 100_000;
+/// Signal numbers, the same on Linux and macOS.
+const SIGABRT: i32 = 6;
+const SIGKILL: i32 = 9;
+/// Printed by the child right before it aborts.
+const MARKER: &str = "CRASH-AT ";
 
 /// Where the child dies.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,7 +44,7 @@ enum Point {
 }
 
 fn points() -> Vec<Point> {
-    let mut points: Vec<Point> = Stage::ALL.into_iter().map(Point::During).collect();
+    let mut points: Vec<Point> = Stage::WRITE.into_iter().map(Point::During).collect();
     points.push(Point::AfterAck);
     points
 }
@@ -42,17 +53,42 @@ fn encode(step: usize, point: Point) -> String {
     match point {
         Point::During(stage) => format!(
             "{step}:{}",
-            Stage::ALL.iter().position(|&s| s == stage).unwrap()
+            Stage::WRITE.iter().position(|&s| s == stage).unwrap()
         ),
         Point::AfterAck => format!("{step}:ack"),
     }
+}
+
+/// What the scenario leaves on disk after a crash at `point` of write
+/// `step`: the old complete state before the rename, the new one from the
+/// rename on.
+fn landed(step: usize, point: Point) -> usize {
+    match point {
+        Point::During(stage) if stage < Stage::Renamed => step - 1,
+        _ => step,
+    }
+}
+
+/// Prints the marker for `mode` and dies.
+fn crash(mode: &str) -> ! {
+    eprintln!("{MARKER}{mode}");
+    std::process::abort();
+}
+
+/// The points named by the child's markers.
+fn crashed_at(output: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter_map(|line| line.strip_prefix(MARKER))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn decode(mode: &str) -> (usize, Point) {
     let (step, point) = mode.split_once(':').unwrap();
     let point = match point {
         "ack" => Point::AfterAck,
-        stage => Point::During(Stage::ALL[stage.parse::<usize>().unwrap()]),
+        stage => Point::During(Stage::WRITE[stage.parse::<usize>().unwrap()]),
     };
     (step.parse().unwrap(), point)
 }
@@ -96,12 +132,13 @@ fn crash_child() {
 
     let (crash_step, point) = decode(&mode);
     let mut writes = 0;
-    storage.set_fault_hook(Box::new(move |stage| {
+    let hook_mode = mode.clone();
+    storage.set_fault_hook(Box::new(move |stage, _| {
         if stage == Stage::Start {
             writes += 1;
         }
         if writes == crash_step && point == Point::During(stage) {
-            std::process::abort();
+            crash(&hook_mode);
         }
         Ok(())
     }));
@@ -110,7 +147,7 @@ fn crash_child() {
         result.unwrap();
         send(&mut sent, step, &released);
         if step == crash_step && point == Point::AfterAck {
-            std::process::abort();
+            crash(&mode);
         }
     }
     panic!("the child reached the end without crashing");
@@ -191,10 +228,18 @@ fn a_crash_at_any_point_of_any_write_recovers_a_complete_state() {
             let _ = fs::remove_file(sent_path(&dir));
             DiskStorage::init(&dir, n(1)).unwrap();
 
-            let output = child(&dir, &encode(step, point)).output().unwrap();
-            assert!(!output.status.success(), "{case}: {}", describe(&output));
-            assert!(
-                !describe(&output).contains("panicked"),
+            let mode = encode(step, point);
+            let output = child(&dir, &mode).output().unwrap();
+            // The child died of its own abort, at the requested point.
+            assert_eq!(
+                output.status.signal(),
+                Some(SIGABRT),
+                "{case}: {}",
+                describe(&output)
+            );
+            assert_eq!(
+                crashed_at(&output),
+                vec![mode],
                 "{case}: {}",
                 describe(&output)
             );
@@ -203,12 +248,7 @@ fn a_crash_at_any_point_of_any_write_recovers_a_complete_state() {
                 .unwrap_or_else(|e| panic!("{case}: recovery failed: {e}"));
             let state = node.hard_state();
 
-            // Exactly the old complete state before the rename, the new one
-            // from the rename on.
-            let landed = match point {
-                Point::During(stage) if stage < Stage::Renamed => step - 1,
-                _ => step,
-            };
+            let landed = landed(step, point);
             assert_eq!((state, node.log().to_vec()), expected(landed), "{case}");
 
             // Everything the child sent is covered by what survived, and the
@@ -288,7 +328,12 @@ fn a_kill_at_an_arbitrary_moment_loses_no_acknowledged_entry() {
         }
         process.kill().unwrap();
         let output = reaper.0.take().unwrap().wait_with_output().unwrap();
-        assert!(!output.status.success(), "{}", describe(&output));
+        assert_eq!(
+            output.status.signal(),
+            Some(SIGKILL),
+            "{}",
+            describe(&output)
+        );
 
         let (mut storage, mut node, _) = DiskStorage::recover(&dir, config()).unwrap();
         let lines = sent_lines(&dir);
@@ -313,4 +358,42 @@ fn a_kill_at_an_arbitrary_moment_loses_no_acknowledged_entry() {
         assert_eq!(node.voted_for(), Some(n(2)));
         assert_no_second_vote(&mut storage, &mut node);
     }
+}
+
+/// Negative control: the checks tell a crash at the requested point from
+/// one at a neighbouring point, and from a child that never crashed.
+#[test]
+fn the_crash_checks_reject_a_crash_at_another_point() {
+    let dir = scratch("crash-control");
+    let _ = fs::remove_file(sent_path(&dir));
+    DiskStorage::init(&dir, n(1)).unwrap();
+    let actual = Point::During(Stage::TempSynced);
+    let requested = Point::During(Stage::Renamed);
+    let output = child(&dir, &encode(3, actual)).output().unwrap();
+    assert_eq!(
+        output.status.signal(),
+        Some(SIGABRT),
+        "{}",
+        describe(&output)
+    );
+    assert_ne!(crashed_at(&output), vec![encode(3, requested)]);
+    let (_, node, _) = DiskStorage::recover(&dir, config()).unwrap();
+    let recovered = (node.hard_state(), node.log().to_vec());
+    assert_eq!(recovered, expected(landed(3, actual)));
+    assert_ne!(recovered, expected(landed(3, requested)));
+
+    // A child asked to crash at a write the scenario never makes finishes
+    // without a marker and fails by panicking, not by the expected abort.
+    let dir = scratch("crash-control-none");
+    let _ = fs::remove_file(sent_path(&dir));
+    DiskStorage::init(&dir, n(1)).unwrap();
+    let output = child(&dir, &encode(STEPS + 1, actual)).output().unwrap();
+    assert!(crashed_at(&output).is_empty(), "{}", describe(&output));
+    assert_ne!(
+        output.status.signal(),
+        Some(SIGABRT),
+        "{}",
+        describe(&output)
+    );
+    assert!(!output.status.success());
 }

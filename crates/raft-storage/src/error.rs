@@ -25,6 +25,13 @@ pub enum StorageError {
     /// `open` found no state file: the directory was never initialized, or
     /// its state was removed. A server that had state must not restart empty.
     Missing(PathBuf),
+    /// `init` was asked to create a data directory whose parent does not
+    /// exist. Missing ancestors are not created, since this storage would
+    /// not make their entries durable.
+    MissingParent(PathBuf),
+    /// This platform offers no way to make a rename durable (no directory
+    /// sync), so the storage refuses to run on it.
+    Unsupported,
     /// `init` found a state or temporary file: the directory already belongs
     /// to a server, or holds the remains of one.
     AlreadyInitialized(PathBuf),
@@ -79,6 +86,12 @@ impl fmt::Display for StorageError {
                 write!(f, "{op} {}: {source}", path.display())
             }
             StorageError::Missing(path) => write!(f, "no state at {}", path.display()),
+            StorageError::MissingParent(path) => {
+                write!(f, "parent directory {} does not exist", path.display())
+            }
+            StorageError::Unsupported => {
+                write!(f, "durable storage is only supported on Unix")
+            }
             StorageError::AlreadyInitialized(path) => {
                 write!(f, "{} already holds state", path.display())
             }

@@ -1,5 +1,8 @@
 //! Real file system tests of `DiskStorage`: initialization, recovery,
-//! rejection of damaged state and failing writes.
+//! rejection of damaged state and failing writes. Unix only, like the
+//! storage itself; `unsupported.rs` covers other platforms.
+
+#![cfg(unix)]
 
 mod common;
 
@@ -9,9 +12,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use raft_core::{Error, HardState, LogIndex, LogWrite, Role, Term};
+use raft_core::{Effect, Error, HardState, LogIndex, LogWrite, Role, Term};
 use raft_storage::format::{self, FORMAT_VERSION};
-use raft_storage::{DiskStorage, STATE_FILE, Stage, StorageError, TEMP_FILE};
+use raft_storage::{DiskStorage, FaultHook, STATE_FILE, Stage, StorageError, TEMP_FILE};
 
 fn state_file(dir: &Path) -> std::path::PathBuf {
     dir.join(STATE_FILE)
@@ -214,16 +217,20 @@ fn state_of_another_node_is_rejected() {
 fn readable_state_the_core_refuses_is_rejected() {
     // A checksummed file whose log is ahead of its term.
     let dir = scratch("log-ahead");
-    let mut storage = DiskStorage::init(&dir, n(1)).unwrap();
-    let write = LogWrite {
-        keep: LogIndex::ZERO,
-        entries: vec![entry(5, 1, "x")],
+    fs::create_dir_all(&dir).unwrap();
+    let stored = format::Stored {
+        id: n(1),
+        state: HardState {
+            current_term: Term::new(1),
+            voted_for: None,
+        },
+        log: vec![entry(5, 1, "x")],
     };
-    let state = HardState {
-        current_term: Term::new(1),
-        voted_for: None,
-    };
-    storage.persist(state, &write).unwrap();
+    fs::write(state_file(&dir), format::encode(&stored)).unwrap();
+    assert!(matches!(
+        DiskStorage::open(&dir),
+        Err(StorageError::Rejected(Error::LastLogTermAhead { .. }))
+    ));
     assert!(matches!(
         DiskStorage::recover(&dir, config()),
         Err(StorageError::Rejected(Error::LastLogTermAhead { .. }))
@@ -275,13 +282,13 @@ fn a_write_that_does_not_fit_the_log_fails_closed() {
 
 #[test]
 fn a_failure_at_any_stage_halts_the_node_and_releases_nothing() {
-    for (k, failing) in Stage::ALL.into_iter().enumerate() {
+    for (k, failing) in Stage::WRITE.into_iter().enumerate() {
         let dir = scratch(&format!("fail-{k}"));
         run_steps(&dir, 1);
         let (mut storage, mut node, _) = DiskStorage::recover(&dir, config()).unwrap();
         let reached = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&reached);
-        storage.set_fault_hook(Box::new(move |stage| {
+        storage.set_fault_hook(Box::new(move |stage, _| {
             seen.lock().unwrap().push(stage);
             if stage == failing {
                 Err(io::Error::other("injected"))
@@ -355,4 +362,308 @@ fn a_real_io_error_fails_closed() {
     }
     let (_, node, _) = DiskStorage::recover(&dir, config()).unwrap();
     assert_eq!((node.hard_state(), node.log().to_vec()), expected(1));
+}
+
+/// A hook that records every stage it sees and fails at `failing`.
+fn recording(failing: Option<Stage>) -> (FaultHook, Arc<Mutex<Vec<Stage>>>) {
+    let reached = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reached);
+    let hook: FaultHook = Box::new(move |stage, _| {
+        seen.lock().unwrap().push(stage);
+        if Some(stage) == failing {
+            Err(io::Error::other("injected"))
+        } else {
+            Ok(())
+        }
+    });
+    (hook, reached)
+}
+
+fn is_injected(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::Io {
+            op: "injected fault",
+            ..
+        }
+    )
+}
+
+#[test]
+fn a_state_renamed_but_not_synced_is_made_durable_before_a_node_acts_on_it() {
+    // Step 1 grants a vote, step 2 acknowledges entries.
+    for step in [1, 2] {
+        let dir = scratch(&format!("unsynced-rename-{step}"));
+        run_steps(&dir, step - 1);
+        let (mut storage, mut node, _) = DiskStorage::recover(&dir, config()).unwrap();
+        let (hook, _) = recording(Some(Stage::DirSynced));
+        storage.set_fault_hook(hook);
+        let (released, result) = drive(&mut storage, &mut node, step_event(step));
+        assert!(released.is_empty(), "step {step}: released {released:?}");
+        assert_eq!(result, Err(Error::Halted));
+        // The new state is visible, but its directory entry may not be durable.
+        let visible = format::decode(&fs::read(state_file(&dir)).unwrap()).unwrap();
+        assert_eq!((visible.state, visible.log), expected(step));
+
+        // While any part of the barrier fails, recovery returns no node, so
+        // nothing that depends on the state can be released.
+        for failing in Stage::RECOVER {
+            let (hook, reached) = recording(Some(failing));
+            let error = DiskStorage::recover_with(&dir, config(), Some(hook)).unwrap_err();
+            assert!(is_injected(&error), "{failing:?}: {error}");
+            assert_eq!(reached.lock().unwrap().last(), Some(&failing));
+        }
+
+        // A retry passes the whole barrier before it returns the node.
+        let (hook, reached) = recording(None);
+        let (mut storage, mut node, _) =
+            DiskStorage::recover_with(&dir, config(), Some(hook)).unwrap();
+        assert_eq!(*reached.lock().unwrap(), Stage::RECOVER.to_vec());
+        reached.lock().unwrap().clear();
+        // The retransmitted request is answered from the durable state,
+        // without another write.
+        let (released, result) = drive(&mut storage, &mut node, step_event(step));
+        result.unwrap();
+        assert!(reached.lock().unwrap().is_empty(), "wrote again");
+        match step {
+            1 => assert_eq!(granted_votes(&released), vec![(1, 2)]),
+            _ => assert_eq!(append_acks(&released), vec![(1, 2)]),
+        }
+    }
+}
+
+#[test]
+fn init_syncs_the_existing_parent_and_never_creates_ancestors() {
+    let base = scratch("init-parent");
+    fs::create_dir_all(&base).unwrap();
+
+    // A missing parent is an error, and nothing is created.
+    let missing = base.join("missing");
+    assert!(matches!(
+        DiskStorage::init(missing.join("node"), n(1)),
+        Err(StorageError::MissingParent(path)) if path == missing
+    ));
+    assert!(!missing.exists());
+
+    // The parent that is synced is the real directory holding the new one.
+    let dir = base.join("node");
+    let synced = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&synced);
+    let hook: FaultHook = Box::new(move |stage, path| {
+        seen.lock().unwrap().push((stage, path.to_path_buf()));
+        Ok(())
+    });
+    DiskStorage::init_with(&dir, n(1), Some(hook)).unwrap();
+    let synced = synced.lock().unwrap();
+    assert_eq!(
+        synced[0],
+        (Stage::ParentSynced, fs::canonicalize(&base).unwrap())
+    );
+    assert_eq!(
+        synced[1..]
+            .iter()
+            .map(|(stage, _)| *stage)
+            .collect::<Vec<_>>(),
+        Stage::WRITE.to_vec(),
+        "the parent is synced before any state is written"
+    );
+}
+
+#[test]
+fn a_parent_that_cannot_be_synced_fails_init_and_recovery() {
+    let dir = scratch("unsyncable-parent");
+    let (hook, reached) = recording(Some(Stage::ParentSynced));
+    let error = DiskStorage::init_with(&dir, n(1), Some(hook)).unwrap_err();
+    assert!(is_injected(&error), "{error}");
+    assert_eq!(*reached.lock().unwrap(), vec![Stage::ParentSynced]);
+    // No state was written, so there is nothing to recover and init can be
+    // retried.
+    assert!(matches!(
+        DiskStorage::recover(&dir, config()),
+        Err(StorageError::Missing(_))
+    ));
+    DiskStorage::init(&dir, n(1)).unwrap();
+
+    // Recovery syncs the parent again and refuses to start if it cannot.
+    let (hook, _) = recording(Some(Stage::ParentSynced));
+    let error = DiskStorage::recover_with(&dir, config(), Some(hook)).unwrap_err();
+    assert!(is_injected(&error), "{error}");
+}
+
+/// Runs `init` and `recover` on the one-component relative path `node` in a
+/// child process whose working directory is the scratch directory.
+#[test]
+fn relative_path_child() {
+    if std::env::var("RAFT_RELATIVE_CHILD").is_err() {
+        return;
+    }
+    let synced = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&synced);
+    let hook: FaultHook = Box::new(move |stage, path| {
+        if stage == Stage::ParentSynced {
+            seen.lock().unwrap().push(path.to_path_buf());
+        }
+        Ok(())
+    });
+    DiskStorage::init_with("node", n(1), Some(hook)).unwrap();
+    let cwd = fs::canonicalize(".").unwrap();
+    assert_eq!(*synced.lock().unwrap(), vec![cwd]);
+    DiskStorage::recover("node", config()).unwrap();
+    println!("RELATIVE-OK");
+}
+
+#[test]
+fn a_relative_data_directory_syncs_the_working_directory() {
+    let base = scratch("relative");
+    fs::create_dir_all(&base).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "relative_path_child", "--nocapture"])
+        .env("RAFT_RELATIVE_CHILD", "1")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("RELATIVE-OK"),
+        "{output:?}"
+    );
+    assert!(base.join("node").join(STATE_FILE).exists());
+}
+
+#[test]
+fn a_stale_temporary_link_is_removed_not_written_through() {
+    // A hard link to the state file: writing through it would tear the
+    // state file itself.
+    let dir = scratch("temp-hard-link");
+    run_steps(&dir, 2);
+    fs::hard_link(state_file(&dir), dir.join(TEMP_FILE)).unwrap();
+    let (mut storage, mut node, _) = DiskStorage::recover(&dir, config()).unwrap();
+    let (hook, _) = recording(Some(Stage::TempPartial));
+    storage.set_fault_hook(hook);
+    let (_, result) = drive(&mut storage, &mut node, step_event(3));
+    assert_eq!(result, Err(Error::Halted));
+    let (_, node, _) = DiskStorage::recover(&dir, config()).unwrap();
+    assert_eq!((node.hard_state(), node.log().to_vec()), expected(2));
+
+    // A symbolic link to a file outside the store is left alone.
+    let dir = scratch("temp-symlink");
+    let outside = dir.with_extension("outside");
+    fs::write(&outside, b"keep me").unwrap();
+    run_steps(&dir, 2);
+    std::os::unix::fs::symlink(&outside, dir.join(TEMP_FILE)).unwrap();
+    let (mut storage, mut node, _) = DiskStorage::recover(&dir, config()).unwrap();
+    let (_, result) = drive(&mut storage, &mut node, step_event(3));
+    result.unwrap();
+    assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+    let (_, node, _) = DiskStorage::recover(&dir, config()).unwrap();
+    assert_eq!((node.hard_state(), node.log().to_vec()), expected(3));
+
+    // A symbolic link to the state file, and a dangling one.
+    for (k, target) in [state_file(&dir), dir.join("nowhere")]
+        .into_iter()
+        .enumerate()
+    {
+        std::os::unix::fs::symlink(&target, dir.join(TEMP_FILE)).unwrap();
+        let (mut storage, mut node, _) = DiskStorage::recover(&dir, config()).unwrap();
+        let (_, result) = drive(&mut storage, &mut node, step_event(4 + k));
+        result.unwrap();
+        assert!(!dir.join("nowhere").exists());
+        let (_, node, _) = DiskStorage::recover(&dir, config()).unwrap();
+        assert_eq!((node.hard_state(), node.log().to_vec()), expected(4 + k));
+    }
+
+    // A temporary name that cannot be removed fails the write closed.
+    let dir = scratch("temp-directory");
+    run_steps(&dir, 2);
+    fs::create_dir(dir.join(TEMP_FILE)).unwrap();
+    let (mut storage, mut node, _) = DiskStorage::recover(&dir, config()).unwrap();
+    let (released, result) = drive(&mut storage, &mut node, step_event(3));
+    assert!(released.is_empty());
+    assert_eq!(result, Err(Error::Halted));
+    assert!(matches!(
+        storage.take_error(),
+        Some(StorageError::Io {
+            op: "remove stale",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn an_invalid_resulting_state_is_refused_before_it_is_written() {
+    let dir = scratch("invalid-state");
+    run_steps(&dir, 2);
+    let term = |t| HardState {
+        current_term: Term::new(t),
+        voted_for: None,
+    };
+    let cases = [
+        // The last entry's term is ahead of the current term.
+        (
+            term(0),
+            LogWrite {
+                keep: LogIndex::new(2),
+                entries: Vec::new(),
+            },
+            "LastLogTermAhead",
+        ),
+        // A term of zero.
+        (
+            term(1),
+            LogWrite {
+                keep: LogIndex::new(2),
+                entries: vec![entry(0, 3, "x")],
+            },
+            "MalformedLog",
+        ),
+        // A decreasing term.
+        (
+            term(2),
+            LogWrite {
+                keep: LogIndex::new(1),
+                entries: vec![entry(2, 2, "x"), entry(1, 3, "y")],
+            },
+            "MalformedLog",
+        ),
+    ];
+    for (state, log, cause) in cases {
+        let (mut storage, mut node, _) = DiskStorage::recover(&dir, config()).unwrap();
+        let (hook, reached) = recording(None);
+        storage.set_fault_hook(hook);
+        // Take a real write request of the node and make its result invalid.
+        let mut effects = node.step(step_event(3)).unwrap();
+        let Some(Effect::Persist {
+            state: requested,
+            log: write,
+            ..
+        }) = effects.first_mut()
+        else {
+            panic!("expected a write, got {effects:?}");
+        };
+        *requested = state;
+        *write = log;
+
+        let outcome = storage.execute(&effects[0]).unwrap();
+        assert!(
+            matches!(outcome, raft_core::Event::PersistFailed(_)),
+            "{cause}"
+        );
+        let error = storage.take_error().unwrap();
+        assert!(format!("{error:?}").contains(cause), "{cause}: {error:?}");
+        assert!(storage.is_poisoned());
+        assert!(
+            reached.lock().unwrap().is_empty(),
+            "{cause}: started writing"
+        );
+        assert!(!dir.join(TEMP_FILE).exists());
+        assert_eq!(node.step(outcome), Err(Error::Halted));
+
+        // The prior state is still on disk.
+        let (_, node, _) = DiskStorage::recover(&dir, config()).unwrap();
+        assert_eq!(
+            (node.hard_state(), node.log().to_vec()),
+            expected(2),
+            "{cause}"
+        );
+    }
 }

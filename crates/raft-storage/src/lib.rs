@@ -47,8 +47,16 @@
 //! [`Stage::Renamed`] leaves the old complete state, one after it the new
 //! complete state; [`Event::Persisted`](raft_core::Event::Persisted) is only
 //! returned after [`Stage::DirSynced`], and the core holds every effect that
-//! depends on the write until then. The repository README traces each point
-//! and lists the file-system assumptions.
+//! depends on the write until then. A state that was renamed into place but
+//! not yet synced is made durable by the recovery barrier
+//! ([`Stage::RECOVER`]) before a node is started on it. The repository
+//! README traces each point and lists the file-system assumptions.
+//!
+//! # Platforms
+//!
+//! Unix only. Elsewhere the standard library cannot sync a directory, so
+//! no rename could be acknowledged as durable; every constructor returns
+//! [`StorageError::Unsupported`].
 
 mod disk;
 mod error;
