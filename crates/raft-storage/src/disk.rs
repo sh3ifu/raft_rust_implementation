@@ -93,7 +93,24 @@ pub type FaultHook = Box<dyn FnMut(Stage, &Path) -> io::Result<()> + Send>;
 /// directory, so every constructor fails with
 /// [`StorageError::Unsupported`]. Only one process may use a directory at a
 /// time.
+///
+/// # Where the store is
+///
+/// The path given to a constructor is resolved once, to an absolute path
+/// with every symbolic link and `.`/`..` component removed
+/// ([`fs::canonicalize`]), and every later operation (reads, writes,
+/// renames, syncs of the directory and of its parent) uses that path. A
+/// relative path therefore names the store relative to the working
+/// directory at construction; changing the working directory afterwards
+/// does not move the store. This assumes that while a storage value is in
+/// use the data directory is not moved or renamed, and no component of the
+/// resolved path is replaced (for example by re-pointing a symbolic link
+/// that was resolved): such a change would make writes land somewhere the
+/// next start may not look. If the given path itself goes through a
+/// symbolic link, the link's own directory entry is not synced, only the
+/// real data directory and its real parent.
 pub struct DiskStorage {
+    /// The data directory, absolute and canonical.
     dir: PathBuf,
     id: NodeId,
     state: HardState,
@@ -139,27 +156,29 @@ impl DiskStorage {
         hook: Option<FaultHook>,
     ) -> Result<Self, StorageError> {
         check_platform()?;
-        let dir = dir.as_ref().to_path_buf();
-        match fs::metadata(&dir) {
+        let given = dir.as_ref();
+        match fs::metadata(given) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => {
                 let source = io::Error::from(io::ErrorKind::NotADirectory);
-                return Err(io_error("use as data directory", &dir)(source));
+                return Err(io_error("use as data directory", given)(source));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // A relative name of one component lives in the current
                 // directory.
-                let parent = match dir.parent() {
+                let parent = match given.parent() {
                     Some(p) if !p.as_os_str().is_empty() => p,
                     _ => Path::new("."),
                 };
                 if !fs::metadata(parent).is_ok_and(|meta| meta.is_dir()) {
                     return Err(StorageError::MissingParent(parent.to_path_buf()));
                 }
-                fs::create_dir(&dir).map_err(io_error("create directory", &dir))?;
+                fs::create_dir(given).map_err(io_error("create directory", given))?;
             }
-            Err(e) => return Err(io_error("inspect", &dir)(e)),
+            Err(e) => return Err(io_error("inspect", given)(e)),
         }
+        // From here on only the resolved path is used.
+        let dir = fs::canonicalize(given).map_err(io_error("resolve", given))?;
         for name in [STATE_FILE, TEMP_FILE] {
             let path = dir.join(name);
             match fs::symlink_metadata(&path) {
@@ -202,7 +221,15 @@ impl DiskStorage {
     /// barrier and of later writes.
     pub fn open_with(dir: impl AsRef<Path>, hook: Option<FaultHook>) -> Result<Self, StorageError> {
         check_platform()?;
-        let dir = dir.as_ref().to_path_buf();
+        let given = dir.as_ref();
+        // From here on only the resolved path is used.
+        let dir = match fs::canonicalize(given) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(StorageError::Missing(given.join(STATE_FILE)));
+            }
+            Err(e) => return Err(io_error("resolve", given)(e)),
+        };
         let path = dir.join(STATE_FILE);
         let mut file = match File::open(&path) {
             Ok(file) => file,
@@ -273,7 +300,7 @@ impl DiskStorage {
         self.hook = Some(hook);
     }
 
-    /// The data directory.
+    /// The data directory, as resolved when the storage was created.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -396,11 +423,10 @@ impl DiskStorage {
         Ok(())
     }
 
-    /// Syncs the directory that holds the data directory's entry, found by
-    /// resolving the data directory's real path.
+    /// Syncs the directory that holds the data directory's entry. The data
+    /// directory's path is canonical, so its parent is the real one.
     fn sync_parent(&mut self) -> Result<(), StorageError> {
-        let real = fs::canonicalize(&self.dir).map_err(io_error("resolve", &self.dir))?;
-        let parent = real.parent().map_or(real.clone(), Path::to_path_buf);
+        let parent = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         sync_dir(&parent)?;
         self.reach(Stage::ParentSynced, &parent)
     }

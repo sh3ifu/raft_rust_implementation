@@ -391,16 +391,21 @@ fn is_injected(error: &StorageError) -> bool {
 
 #[test]
 fn a_state_renamed_but_not_synced_is_made_durable_before_a_node_acts_on_it() {
-    // Step 1 grants a vote, step 2 acknowledges entries.
-    for step in [1, 2] {
-        let dir = scratch(&format!("unsynced-rename-{step}"));
+    // Step 1 grants a vote, step 2 acknowledges entries. The write fails
+    // right after the rename, or after the directory sync.
+    for (step, failing_write) in [1, 2]
+        .into_iter()
+        .flat_map(|step| [(step, Stage::Renamed), (step, Stage::DirSynced)])
+    {
+        let dir = scratch(&format!("unsynced-rename-{step}-{failing_write:?}"));
         run_steps(&dir, step - 1);
         let (mut storage, mut node, _) = DiskStorage::recover(&dir, config()).unwrap();
-        let (hook, _) = recording(Some(Stage::DirSynced));
+        let (hook, reached) = recording(Some(failing_write));
         storage.set_fault_hook(hook);
         let (released, result) = drive(&mut storage, &mut node, step_event(step));
         assert!(released.is_empty(), "step {step}: released {released:?}");
         assert_eq!(result, Err(Error::Halted));
+        assert_eq!(reached.lock().unwrap().last(), Some(&failing_write));
         // The new state is visible, but its directory entry may not be durable.
         let visible = format::decode(&fs::read(state_file(&dir)).unwrap()).unwrap();
         assert_eq!((visible.state, visible.log), expected(step));
@@ -665,5 +670,100 @@ fn an_invalid_resulting_state_is_refused_before_it_is_written() {
             expected(2),
             "{cause}"
         );
+    }
+}
+
+/// Opens or creates the store `node` relative to the working directory `A`,
+/// then changes the working directory to `B`, where another store of the
+/// same name exists, and keeps writing. Runs in its own process, since the
+/// working directory is per process.
+#[test]
+fn chdir_child() {
+    let (Ok(a), Ok(b), Ok(mode)) = (
+        std::env::var("RAFT_CHDIR_A"),
+        std::env::var("RAFT_CHDIR_B"),
+        std::env::var("RAFT_CHDIR_MODE"),
+    ) else {
+        return;
+    };
+    std::env::set_current_dir(&a).unwrap();
+    let (mut storage, mut node, first) = match mode.as_str() {
+        "init" => {
+            let storage = DiskStorage::init("node", n(1)).unwrap();
+            let (node, _) =
+                raft_core::Node::new(config(), HardState::default(), Vec::new()).unwrap();
+            (storage, node, 1)
+        }
+        _ => {
+            let (storage, node, _) = DiskStorage::recover("node", config()).unwrap();
+            (storage, node, 2)
+        }
+    };
+    let home = fs::canonicalize(Path::new(&a).join("node")).unwrap();
+    std::env::set_current_dir(&b).unwrap();
+    for step in first..=first + 1 {
+        let (released, result) = drive(&mut storage, &mut node, step_event(step));
+        result.unwrap();
+        let sent = (granted_votes(&released), append_acks(&released));
+        assert_ne!(sent, (vec![], vec![]), "step {step} released nothing");
+        println!("ACKED {step}");
+    }
+    assert_eq!(storage.dir(), home);
+    // A later open of the same relative name, from B, finds B's store.
+    if mode == "open" {
+        assert_eq!(
+            DiskStorage::open("node").unwrap().hard_state(),
+            HardState::default()
+        );
+    }
+    println!("CHDIR-OK");
+}
+
+#[test]
+fn a_store_stays_where_it_was_opened_when_the_working_directory_changes() {
+    for mode in ["init", "open"] {
+        let base = scratch(&format!("chdir-{mode}"));
+        let (a, b) = (base.join("a"), base.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        // B holds a store of the same name, which must not change.
+        DiskStorage::init(b.join("node"), n(1)).unwrap();
+        let b_before = fs::read(b.join("node").join(STATE_FILE)).unwrap();
+        if mode == "open" {
+            run_steps(&a.join("node"), 1);
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "chdir_child", "--nocapture"])
+            .env("RAFT_CHDIR_A", &a)
+            .env("RAFT_CHDIR_B", &b)
+            .env("RAFT_CHDIR_MODE", mode)
+            .output()
+            .unwrap();
+        // Everything the child acknowledged is in A; B is byte for byte
+        // unchanged and has no temporary file.
+        let report = format!("{mode}: child {output:?}");
+        let last = if mode == "init" { 2 } else { 3 };
+        let (_, node, _) = DiskStorage::recover(a.join("node"), config()).unwrap();
+        assert_eq!(
+            (node.hard_state(), node.log().to_vec()),
+            expected(last),
+            "{report}"
+        );
+        assert_eq!(
+            fs::read(b.join("node").join(STATE_FILE)).unwrap(),
+            b_before,
+            "{report}"
+        );
+        assert!(!b.join("node").join(TEMP_FILE).exists(), "{report}");
+        assert!(!b.join(STATE_FILE).exists() && !a.join(STATE_FILE).exists());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("CHDIR-OK"),
+            "{mode}: {output:?}"
+        );
+        let acked: Vec<&str> = stdout.lines().filter(|l| l.starts_with("ACKED ")).collect();
+        assert_eq!(acked.len(), 2, "{mode}: {stdout}");
+        assert_eq!(acked.last(), Some(&format!("ACKED {last}").as_str()));
     }
 }

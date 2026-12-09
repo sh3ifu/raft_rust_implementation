@@ -151,7 +151,9 @@ The `crash` tests in `crates/raft-storage/tests/crash.rs` run a child process th
 of each write and after the acknowledgement. The child prints a marker naming the point just
 before it aborts; the parent checks the marker and that the child died of `SIGABRT`, then that
 the recovered state is exactly the old or the new complete state expected at that point, that
-every vote and append success the child sent is covered, and that the recovered node refuses a
+the child released exactly the effects of the acknowledged writes (every response field,
+including the match index of each append success, in order), that every vote and append
+success it sent is covered, and that the recovered node refuses a
 second vote in the same term. A negative control shows these checks reject a crash at a
 neighbouring point and a child that never crashed. Another test kills a child that keeps
 appending at an arbitrary moment with `SIGKILL`.
@@ -167,8 +169,12 @@ appending at an arbitrary moment with `SIGKILL`.
   rename could be acknowledged as durable; `init`, `open` and `recover` return
   `StorageError::Unsupported` there, and the file-system tests run only on Unix.
 - The data directory's parent must already exist and be durable; `init` never creates
-  ancestors. If the data directory path is itself a symbolic link, the link's own entry is
-  not synced, only the real directory and its real parent.
+  ancestors. The path given to `init`, `open` or `recover` is resolved once to an absolute,
+  canonical path, and every later read, write, rename and sync uses it, so changing the working
+  directory does not move the store. The data directory must not be moved or renamed, nor a
+  resolved symbolic link re-pointed, while it is open. If the data directory path is itself a
+  symbolic link, the link's own entry is not synced, only the real directory and its real
+  parent.
 - The format is versioned (magic, version, node id, length, CRC-32C). Every write rewrites the
   whole log, which is linear in its size; compaction (v0.7) will bound it.
 - **What the tests prove:** process crashes and kills at every step of the write protocol, on

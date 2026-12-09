@@ -1,8 +1,10 @@
 //! Real process crashes. The tests re-run this test binary as a child that
 //! drives node `n1` through its storage and dies abruptly: `abort` at a
 //! chosen point of a chosen write, or `SIGKILL` at an arbitrary moment.
-//! The child records every vote and append success it releases to a `sent`
-//! file before going on, as a real server would send them. Right before an
+//! The child records every effect it releases (each response with all its
+//! fields, applied entries, timer armings) to a `sent` file before going
+//! on, as a real server would send them, and the parent compares that
+//! sequence line by line with what the scenario must release. Right before an
 //! abort it prints a `CRASH-AT` marker naming the point, so the parent can
 //! check the child died where it was asked to, and of the expected signal.
 //! The parent then recovers the directory and checks it. Unix only, like
@@ -20,7 +22,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::*;
-use raft_core::{Effect, Node};
+use raft_core::{Effect, Message, Node};
 use raft_storage::{DiskStorage, Stage};
 
 const DIR: &str = "RAFT_CRASH_DIR";
@@ -93,19 +95,94 @@ fn decode(mode: &str) -> (usize, Point) {
     (step.parse().unwrap(), point)
 }
 
-/// Appends what `effects` tell other servers to the `sent` file: a line
-/// `vote <term> <candidate>` per granted vote and `ack <step> <term> <index>`
-/// per append success. A process crash keeps written data, so no sync.
-fn send(sent: &mut File, step: usize, effects: &[Effect]) {
+/// Appends every effect the node released to the `sent` file, one line
+/// each, in order, labelled with `step`. A process crash keeps written data,
+/// so no sync.
+fn send(sent: &mut File, step: u64, effects: &[Effect]) {
     let mut lines = String::new();
-    for (term, candidate) in granted_votes(effects) {
-        lines.push_str(&format!("vote {term} {candidate}\n"));
+    for effect in effects {
+        lines.push_str(&format!("{step} {}\n", effect_line(effect)));
     }
-    for (term, index) in append_acks(effects) {
-        lines.push_str(&format!("ack {step} {term} {index}\n"));
-    }
-    // One write, so a reader never sees half a line of it.
+    // One write per batch, so a reader never sees part of a batch.
     sent.write_all(lines.as_bytes()).unwrap();
+}
+
+/// Every field of a released effect that another server or the state
+/// machine would see; timer tokens are left out.
+fn effect_line(effect: &Effect) -> String {
+    match effect {
+        Effect::Send {
+            to,
+            message: Message::RequestVoteResponse(r),
+        } => format!(
+            "send to={} vote term={} granted={}",
+            to.get(),
+            r.term.get(),
+            r.vote_granted
+        ),
+        Effect::Send {
+            to,
+            message: Message::AppendEntriesResponse(r),
+        } => format!(
+            "send to={} append term={} request_term={} success={} index={} last={}",
+            to.get(),
+            r.term.get(),
+            r.request_term.get(),
+            r.success,
+            r.index.get(),
+            r.last_log_index.get()
+        ),
+        Effect::Apply { entry } => {
+            format!(
+                "apply index={} term={}",
+                entry.index.get(),
+                entry.term.get()
+            )
+        }
+        Effect::ArmTimer { kind, .. } => format!("timer {kind:?}"),
+        other => format!("unexpected {other:?}"),
+    }
+}
+
+/// Exactly what scenario step `step` releases once its write is durable.
+fn released_by(step: usize) -> Vec<String> {
+    let lines: &[&str] = match step {
+        1 => &["send to=2 vote term=1 granted=true"],
+        // The match index is the last entry of the request.
+        2 => &["send to=2 append term=1 request_term=1 success=true index=2 last=2"],
+        3 => &["send to=3 vote term=2 granted=true"],
+        4 => &[
+            "apply index=1 term=1",
+            "apply index=2 term=1",
+            "send to=3 append term=2 request_term=2 success=true index=3 last=3",
+        ],
+        5 => &["send to=2 append term=3 request_term=3 success=true index=3 last=3"],
+        _ => panic!("no step {step}"),
+    };
+    lines
+        .iter()
+        .copied()
+        .chain(["timer Election"])
+        .map(|line| format!("{step} {line}"))
+        .collect()
+}
+
+/// What a step's response promised: a vote (term, candidate) or an
+/// acknowledgement (request term, match index).
+enum Promise {
+    Vote(u64, u64),
+    Ack(u64, usize),
+}
+
+fn promised_by(step: usize) -> Promise {
+    match step {
+        1 => Promise::Vote(1, 2),
+        2 => Promise::Ack(1, 2),
+        3 => Promise::Vote(2, 3),
+        4 => Promise::Ack(2, 3),
+        5 => Promise::Ack(3, 3),
+        _ => panic!("no step {step}"),
+    }
 }
 
 fn sent_path(dir: &Path) -> PathBuf {
@@ -145,7 +222,7 @@ fn crash_child() {
     for step in 1..=STEPS {
         let (released, result) = drive(&mut storage, &mut node, step_event(step));
         result.unwrap();
-        send(&mut sent, step, &released);
+        send(&mut sent, step as u64, &released);
         if step == crash_step && point == Point::AfterAck {
             crash(&mode);
         }
@@ -169,7 +246,7 @@ fn run_forever(storage: &mut DiskStorage, node: &mut Node, sent: &mut File) -> !
         );
         let (released, result) = drive(storage, node, event);
         result.unwrap();
-        send(sent, 0, &released);
+        send(sent, index, &released);
     }
     panic!("the child was never killed");
 }
@@ -195,25 +272,12 @@ fn describe(output: &Output) -> String {
     )
 }
 
-/// The complete lines of the `sent` file, split into words.
-fn sent_lines(dir: &Path) -> Vec<Vec<u64>> {
+/// The complete lines of the `sent` file.
+fn sent_lines(dir: &Path) -> Vec<String> {
     let text = fs::read_to_string(sent_path(dir)).unwrap_or_default();
     // A line the child is still writing has no newline yet.
     let complete = &text[..text.rfind('\n').map_or(0, |end| end + 1)];
-    complete
-        .lines()
-        .map(|line| {
-            let mut words = line.split(' ');
-            let kind = match words.next().unwrap() {
-                "vote" => 0,
-                "ack" => 1,
-                other => panic!("unexpected line {other}"),
-            };
-            std::iter::once(kind)
-                .chain(words.map(|w| w.parse().unwrap()))
-                .collect()
-        })
-        .collect()
+    complete.lines().map(str::to_owned).collect()
 }
 
 #[test]
@@ -251,32 +315,36 @@ fn a_crash_at_any_point_of_any_write_recovers_a_complete_state() {
             let landed = landed(step, point);
             assert_eq!((state, node.log().to_vec()), expected(landed), "{case}");
 
-            // Everything the child sent is covered by what survived, and the
-            // crashed write's effects were sent only after it was acknowledged.
-            let lines = sent_lines(&dir);
-            // Each step sends exactly one vote or append success.
+            // The child released exactly the effects of the acknowledged
+            // steps, in order: nothing of the crashed write before its
+            // acknowledgement.
             let sent_steps = if point == Point::AfterAck {
                 step
             } else {
                 step - 1
             };
-            assert_eq!(lines.len(), sent_steps, "{case}: sent {lines:?}");
-            for line in &lines {
-                match line[..] {
-                    [0, term, candidate] => assert!(
+            let released: Vec<String> = (1..=sent_steps).flat_map(released_by).collect();
+            assert_eq!(sent_lines(&dir), released, "{case}");
+
+            // What those responses promised survived.
+            for sent in 1..=sent_steps {
+                match promised_by(sent) {
+                    Promise::Vote(term, candidate) => assert!(
                         state.current_term.get() > term
                             || (state.current_term.get() == term
                                 && state.voted_for == Some(n(candidate))),
                         "{case}: vote for n{candidate} in term {term} lost, recovered {state:?}"
                     ),
-                    [1, acked_step, term, index] => {
-                        let index = usize::try_from(index).unwrap();
-                        let acked = &expected(usize::try_from(acked_step).unwrap()).1[..index];
-                        if state.current_term.get() == term {
-                            assert_eq!(&node.log()[..index], acked, "{case}: acked entries lost");
-                        }
+                    // Entries of an older term may since have been replaced
+                    // by a later leader, durably.
+                    Promise::Ack(term, index) if state.current_term.get() == term => {
+                        assert_eq!(
+                            node.log()[..index],
+                            expected(sent).1[..index],
+                            "{case}: acknowledged entries lost"
+                        );
                     }
-                    _ => panic!("{case}: bad line {line:?}"),
+                    Promise::Ack(..) => {}
                 }
             }
 
@@ -311,7 +379,8 @@ impl Drop for Reaper {
 
 #[test]
 fn a_kill_at_an_arbitrary_moment_loses_no_acknowledged_entry() {
-    for (round, threshold) in [5usize, 40, 120].into_iter().enumerate() {
+    // Thresholds count lines: two per batch.
+    for (round, threshold) in [10usize, 80, 240].into_iter().enumerate() {
         let dir = scratch(&format!("kill-{round}"));
         let _ = fs::remove_file(sent_path(&dir));
         DiskStorage::init(&dir, n(1)).unwrap();
@@ -336,16 +405,22 @@ fn a_kill_at_an_arbitrary_moment_loses_no_acknowledged_entry() {
         );
 
         let (mut storage, mut node, _) = DiskStorage::recover(&dir, config()).unwrap();
+        // The vote, then one success per appended entry whose match index
+        // is that entry, each followed by its timer, and nothing else.
         let lines = sent_lines(&dir);
-        assert_eq!(lines[0], vec![0, 1, 2], "first line is the vote");
-        let acked = lines[1..]
-            .iter()
-            .map(|line| match line[..] {
-                [1, 0, 1, index] => index,
-                _ => panic!("bad line {line:?}"),
-            })
-            .max()
-            .unwrap();
+        assert_eq!(lines.len() % 2, 0, "a batch was split: {lines:?}");
+        let acked = lines.len() as u64 / 2 - 1;
+        let mut released = vec![
+            "0 send to=2 vote term=1 granted=true".to_owned(),
+            "0 timer Election".to_owned(),
+        ];
+        for index in 1..=acked {
+            released.push(format!(
+                "{index} send to=2 append term=1 request_term=1 success=true index={index} last={index}"
+            ));
+            released.push(format!("{index} timer Election"));
+        }
+        assert_eq!(lines, released);
         assert!(
             node.log().len() as u64 >= acked,
             "acked {acked}, recovered {}",
