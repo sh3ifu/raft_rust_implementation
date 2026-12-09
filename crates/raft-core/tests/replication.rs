@@ -955,6 +955,14 @@ fn random_faults_never_break_log_safety_and_logs_converge() {
             }
             let expected = sim.nodes[&leader].log().to_vec();
             assert_eq!(expected.last().unwrap().command, b"final", "{ctx}");
+            // Nothing seen committed during the faults was lost.
+            for (index, (entry, _)) in &sim.committed {
+                assert_eq!(
+                    expected.get(index.get() as usize - 1),
+                    Some(entry),
+                    "{ctx}: committed entry {index}"
+                );
+            }
             for &n in &sim.members {
                 let node = &sim.nodes[&n];
                 assert_eq!(node.log(), expected, "{ctx}: log of {n}");
