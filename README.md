@@ -5,20 +5,50 @@
 An implementation of the [Raft consensus algorithm](https://raft.github.io/) in Rust,
 built from scratch as a learning project and grown step by step towards production quality.
 
-> **Status:** early development. Leader election (§5.1–5.2) is implemented in `raft-core`
-> for a fixed cluster; log replication, on-disk persistence, snapshots and membership changes
-> are not. The core holds back everything that depends on `currentTerm`/`votedFor` until its
-> host acknowledges that they are durable, but no storage layer exists yet.
+> **Status:** early development. Leader election (§5.1–5.2) and log replication (§5.3–5.4)
+> are implemented in `raft-core` for a fixed cluster; on-disk persistence, snapshots and
+> membership changes are not. The core holds back everything that depends on
+> `currentTerm`, `votedFor` or the log until its host acknowledges that they are durable, but
+> no storage layer exists yet.
+
+## Log replication (v0.2)
+
+State added to each `Node`: the log (durable, written with the hard state), the volatile
+`commitIndex` and `lastApplied`, and, while leader, `nextIndex`/`matchIndex` per peer (reset on
+every election).
+
+- A client command enters as `Event::Propose`; only the leader accepts it (`Error::NotLeader`
+  otherwise), appends it in its term and sends `AppendEntries` with every entry from each
+  peer's `nextIndex` on.
+- A follower accepts a request only if it holds `prev_log_index` with `prev_log_term`. It keeps
+  entries it already agrees with, deletes from the first conflicting entry on, appends the
+  rest, and advances its commit index to `min(leader_commit, prev_log_index + entries.len())`.
+  A request that would delete a committed entry, or whose entries could not form a valid log
+  (out-of-sequence index, term 0, decreasing term), is dropped; the same rule validates a
+  recovered log in `Node::new`, so anything a node persists it can restart from. Indices from
+  the network are converted and added with overflow checks.
+- Responses carry the index and the term of the request they answer. The leader ignores
+  answers to requests of another term (a higher responder term still deposes it), raises
+  `matchIndex` and never lowers it; only the rejection of its current probe moves `nextIndex`
+  back.
+- A leader that steps down drops the `AppendEntries` requests it still holds, so it never sends
+  entries that did not become durable.
+- The leader commits the highest index stored on a majority, counting its own log only as far
+  as it is durable, and only if that entry is from its current term (§5.4.2). Committed
+  entries come out as `Effect::Apply`, in order, once each per `Node` value.
 
 ## Durability contract
 
-`raft-core` enforces Figure 2's rule that `currentTerm` and `votedFor` reach stable storage
-before the server responds to anyone:
+`raft-core` enforces Figure 2's rule that `currentTerm`, `votedFor` and the log reach stable
+storage before the server responds to anyone:
 
-1. When an event changes the hard state, `Node::step` returns a lone `Effect::Persist { token, state }`.
-   Every message and timer arming that the event produced is held inside the node, and so is
-   anything produced by later events while that write is in flight, including a repeated
-   answer to a retransmitted `RequestVote`.
+1. When an event changes the hard state or the log, `Node::step` returns a lone
+   `Effect::Persist { token, state, log }`, where `log` says how many stored entries to keep
+   and which to append; the host applies both atomically. Every message, applied entry and
+   timer arming that the event produced is held inside the node, and so is anything produced
+   by later events while that write is in flight, including a repeated answer to a
+   retransmitted `RequestVote` or `AppendEntries`. If the log is truncated meanwhile, held
+   `AppendEntries` successes that cover a deleted entry are dropped.
 2. The host writes the state atomically (e.g. write and `fsync`) and reports the outcome with
    `Event::Persisted(token)`. The node then releases the held effects, or requests the next
    write first if its state moved on in the meantime.
@@ -30,7 +60,7 @@ before the server responds to anyone:
    value, so when replacing a node the host must fence its outstanding writes, write
    outcomes and timers so none of them reach the replacement.
 
-After a crash the host restarts the node from the last durable hard state. A write that was
+After a crash the host restarts the node from the last durable hard state and log. A write that was
 in flight either landed or did not; in both cases nothing that depended on it was sent, so a
 server never votes twice in one term. A node already at term `u64::MAX` cannot start an
 election: the timeout only re-arms its election timer.

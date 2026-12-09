@@ -57,9 +57,22 @@ pub struct AppendEntriesRequest {
 pub struct AppendEntriesResponse {
     /// Follower's current term, for the leader to update itself.
     pub term: Term,
+    /// Term of the request answered. A rejection of a delayed request from
+    /// an earlier term can carry the leader's current `term`; this tells the
+    /// leader the answer is not about its current requests.
+    pub request_term: Term,
     /// `true` if the follower had an entry matching `prev_log_index` and
     /// `prev_log_term`, and therefore accepted the entries.
     pub success: bool,
+    /// On success, `prev_log_index + entries.len()` of the request answered:
+    /// the follower's log now matches the leader's up to this index. On
+    /// failure, the `prev_log_index` that was rejected. Either way it ties
+    /// the response to its request, so the leader can recognise duplicated
+    /// and reordered responses.
+    pub index: LogIndex,
+    /// Index of the follower's last entry when it answered. After a
+    /// rejection it lets the leader skip back past a gap in one step.
+    pub last_log_index: LogIndex,
 }
 
 /// Any message one Raft server can send to another.
@@ -119,7 +132,10 @@ mod tests {
             }),
             Message::AppendEntriesResponse(AppendEntriesResponse {
                 term,
+                request_term: term,
                 success: false,
+                index: LogIndex::ZERO,
+                last_log_index: LogIndex::ZERO,
             }),
         ];
 

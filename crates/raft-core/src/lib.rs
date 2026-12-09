@@ -12,8 +12,8 @@
 //! The entry point is [`Node`]; its module documentation describes how a host
 //! drives it, in particular how hard-state writes are acknowledged before any
 //! effect that depends on them is released.
-//! This version implements leader election only (§5.1–5.2, with the §5.4.1
-//! voting restriction).
+//! This version implements leader election and log replication (§5.1–5.4)
+//! for a fixed cluster.
 
 mod config;
 mod entry;
@@ -28,5 +28,7 @@ pub use error::Error;
 pub use message::{
     AppendEntriesRequest, AppendEntriesResponse, Message, RequestVoteRequest, RequestVoteResponse,
 };
-pub use node::{Effect, Event, HardState, Node, PersistToken, Role, TimerKind, TimerToken};
+pub use node::{
+    Effect, Event, HardState, LogWrite, Node, PersistToken, Role, TimerKind, TimerToken,
+};
 pub use types::{LogIndex, NodeId, Term};
