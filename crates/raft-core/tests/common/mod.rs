@@ -32,9 +32,13 @@
 //! * within one incarnation, a running node's entries up to its commit index
 //!   never change, even while the commit index stays put,
 //! * with `check_commit_quorum`, an entry a node newly holds as committed is
-//!   on the disks of a majority at that moment,
+//!   on the disks of a majority at that moment, before the node's own write
+//!   of it lands,
 //! * every entry a node applied is on its disk, also while it is down, so it
-//!   survives a restart, and
+//!   survives a restart,
+//! * once the host has carried out a batch and the node has no write in
+//!   flight, the host has applied exactly up to the node's `lastApplied`,
+//!   and
 //! * a leader's `matchIndex` for a peer never decreases within its term.
 //!
 //! These checks run after every batch of effects, every write that lands or
@@ -337,6 +341,8 @@ pub struct Sim {
     next_seq: u64,
     /// Sequence numbers of the messages a node has processed.
     delivered: BTreeSet<u64>,
+    /// Highest sequence number each node has processed.
+    latest_delivered: BTreeMap<NodeId, u64>,
 }
 
 impl Sim {
@@ -411,6 +417,7 @@ impl Sim {
             trace: Vec::new(),
             next_seq: 0,
             delivered: BTreeSet::new(),
+            latest_delivered: BTreeMap::new(),
         };
         for &m in &members {
             let (hard_state, log) = state(m);
@@ -520,6 +527,9 @@ impl Sim {
                     );
                     let previous = self.in_flight.insert(n, (token, hard_state, log));
                     assert_eq!(previous, None, "{n}: two writes in flight");
+                    // Check what the step changed, a commit index above all,
+                    // against the disks as they are before this write lands.
+                    self.check_safety();
                     if !self.manual_persist.contains(&n) {
                         released = self.complete_persist(n.get());
                     }
@@ -617,6 +627,19 @@ impl Sim {
             }
         }
         self.check_safety();
+        // The node counts an entry as applied as soon as it commits it, but
+        // may hold the `Apply` back until a write lands. With no write in
+        // flight it holds nothing, so once the host has executed the whole
+        // batch it must have applied exactly that far.
+        let node = &self.nodes[&n];
+        if !self.in_flight.contains_key(&n) && !node.is_halted() {
+            assert_eq!(
+                self.applied[&n].len() as u64,
+                node.last_applied().get(),
+                "{n}: the host applied fewer or more entries than lastApplied {}",
+                node.last_applied()
+            );
+        }
         released
     }
 
@@ -894,18 +917,18 @@ impl Sim {
             self.count("partition_drop");
             return;
         }
-        // Counted only for a message the node actually processes: a second
-        // delivery of the same message, or one that overtakes a message
-        // sent earlier to the same node that is still on its way.
+        // Counted only for messages the node actually processes: a second
+        // delivery of the same message, or the first delivery of a message
+        // after the node already processed one sent to it later.
         if !self.delivered.insert(envelope.seq) {
             self.count("duplicate");
-        }
-        if self
-            .queue
-            .iter()
-            .any(|e| e.to == envelope.to && e.seq < envelope.seq)
-        {
-            self.count("reorder");
+        } else {
+            let latest = self.latest_delivered.entry(envelope.to).or_insert(0);
+            let overtaken = envelope.seq < *latest;
+            *latest = (*latest).max(envelope.seq);
+            if overtaken {
+                self.count("reorder");
+            }
         }
         self.step(
             envelope.to,
@@ -1323,8 +1346,8 @@ impl Fault {
 
 /// Every counter a long enough chaos run must have seen move: one per kind
 /// of step, plus what took effect at delivery (`duplicate`: a message
-/// processed a second time; `reorder`: one processed before an earlier
-/// message to the same node; `partition_drop`) and at the host (`fenced`: an
+/// processed a second time; `reorder`: a message first processed after one
+/// sent later to the same node; `partition_drop`) and at the host (`fenced`: an
 /// event of an earlier incarnation dropped while a newer one runs).
 pub const FAULT_KINDS: [&str; 22] = [
     "deliver",
