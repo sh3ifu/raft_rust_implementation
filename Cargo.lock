@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "raft-core"
 version = "0.0.1"
+
+[[package]]
+name = "raft-storage"
+version = "0.0.1"
+dependencies = [
+ "raft-core",
+]
