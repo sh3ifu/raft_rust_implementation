@@ -7,10 +7,9 @@ built from scratch as a learning project and grown step by step towards producti
 
 > **Status:** early development. Leader election (§5.1–5.2) and log replication (§5.3–5.4)
 > are implemented in `raft-core` for a fixed cluster and tested under a deterministic
-> fault-injecting simulator; on-disk persistence, snapshots and
-> membership changes are not. The core holds back everything that depends on
-> `currentTerm`, `votedFor` or the log until its host acknowledges that they are durable, but
-> no storage layer exists yet.
+> fault-injecting simulator. `raft-storage` keeps the hard state and log on disk and
+> recovers a node from it, tested with real process crashes. Networking, snapshots and
+> membership changes are not implemented yet.
 
 ## Log replication (v0.2)
 
@@ -104,6 +103,90 @@ in flight either landed or did not; in both cases nothing that depended on it wa
 server never votes twice in one term. A node already at term `u64::MAX` cannot start an
 election: the timeout only re-arms its election timer.
 
+## Durable storage and recovery (v0.4)
+
+`crates/raft-storage` is the host side of the durability contract above: `DiskStorage` carries
+out `Effect::Persist` on a real file system (`execute`) and hands back `Event::Persisted` or
+`Event::PersistFailed`, and `DiskStorage::recover` rebuilds a `Node` from what is on disk. The
+core is unchanged.
+
+### Affected transitions
+
+| Step | Core | Storage |
+|------|------|---------|
+| Fresh server | `Node::new(config, HardState::default(), [])` | `DiskStorage::init(dir, id)` requires the parent directory to exist, creates `dir` if needed, `fsync`s the parent, then durably writes that empty state; refuses a directory that already holds a state or temporary file |
+| Restart | `Node::new(config, state, log)` validates the recovered state | `DiskStorage::recover(dir, config)` reads and checks the file, then `fsync`s it, the data directory and its parent (the recovery barrier) and only then calls `Node::new`; a missing, truncated, corrupt, invalid or foreign file, or a failed barrier, is a typed error, never a fresh start |
+| Write requested | `step` returns a lone `Persist { token, state, log }`; every dependent effect is held | `execute` refuses a resulting state `Node::new` could not start from, removes any stale `raft-state.tmp` (a link is removed, never followed), creates it anew, writes the whole new state, `fsync`s it, renames it over `raft-state` and `fsync`s the directory |
+| Write durable | `Persisted(token)` moves `durable`, releases held effects (or asks for the next write) | returned only after the directory `fsync` succeeded |
+| Write failed | `PersistFailed(token)`: node drops held effects and halts | returned on any error; the storage is poisoned and refuses further writes, the host rebuilds both with `DiskStorage::recover` |
+
+### Crash points
+
+A deterministic trace for follower `n1` of `{n1, n2, n3}` at term 4, no vote, log `[1@1]`, receiving
+`RequestVote { term: 5, candidate: n2, last log 1@1 }`. The node answers with
+`Persist { state: (5, n2), keep: 1, entries: [] }` and holds the granted vote.
+
+| # | Crash point | On disk after a process crash | Recovered | Was the vote sent? |
+|---|-------------|-------------------------------|-----------|--------------------|
+| 1 | before anything is written | `raft-state` = old | (4, none) | no |
+| 2 | part of the temporary file written | old, torn `.tmp` ignored | (4, none) | no |
+| 3 | temporary file written, not `fsync`ed | old, `.tmp` ignored | (4, none) | no |
+| 4 | temporary file `fsync`ed, not renamed | old, `.tmp` ignored | (4, none) | no |
+| 5 | renamed, directory not `fsync`ed | new; the recovery barrier makes it durable before the node starts | (5, n2) | no |
+| 6 | directory `fsync`ed, `Persisted` not yet delivered | new | (5, n2) | no |
+| 7 | after `Persisted`: vote released and sent | new | (5, n2) | yes |
+
+Up to point 4 the old state is complete and nothing depending on the new one left the node; at
+points 5 and 6 the new state is complete and nothing has been sent yet, so either is safe; from
+point 7 on the new state must survive, and does, because `Persisted` is only issued after point 6.
+A write that *fails* at point 5 or 6 (say the directory `fsync` errors) leaves the same visible
+but possibly not durable file; the node halts, and the rebuilt one is only returned once the
+recovery barrier succeeded, so it never acts on (5, n2) before that state is durable. A recovered
+node at (5, n2) may repeat its vote for `n2` but refuses `n3` in term 5. The same
+points apply to a log write: an `AppendEntries` success leaves the node only after point 6, so a
+recovered log always holds every entry the node acknowledged.
+
+The `crash` tests in `crates/raft-storage/tests/crash.rs` run a child process through five writes
+(votes, appends, a conflicting truncation) and abort it with `std::process::abort` at each point
+of each write and after the acknowledgement. The child prints a marker naming the point just
+before it aborts; the parent checks the marker and that the child died of `SIGABRT`, then that
+the recovered state is exactly the old or the new complete state expected at that point, that
+the child released exactly the effects of the acknowledged writes (every response field,
+including the match index of each append success, in order), that every vote and append
+success it sent is covered, and that the recovered node refuses a
+second vote in the same term. A negative control shows these checks reject a crash at a
+neighbouring point and a child that never crashed. Another test kills a child that keeps
+appending at an arbitrary moment with `SIGKILL`.
+
+### File system assumptions and limits
+
+- One process owns a data directory at a time; nothing enforces it (no lock file).
+- `rename` within a directory atomically replaces the target, and a file `fsync` followed by a
+  directory `fsync` makes both its contents and the rename durable (POSIX file systems such as
+  ext4, XFS, APFS). Rust's `sync_all` uses `F_FULLFSYNC` on macOS, which also flushes the drive
+  cache.
+- **Unix only.** Elsewhere (Windows) the standard library cannot `fsync` a directory, so no
+  rename could be acknowledged as durable; `init`, `open` and `recover` return
+  `StorageError::Unsupported` there, and the file-system tests run only on Unix.
+- The data directory's parent must already exist and be durable; `init` never creates
+  ancestors. The path given to `init`, `open` or `recover` is resolved once to an absolute,
+  canonical path, and every later read, write, rename and sync uses it, so changing the working
+  directory does not move the store. The data directory must not be moved or renamed, nor a
+  resolved symbolic link re-pointed, while it is open. If the data directory path is itself a
+  symbolic link, the link's own entry is not synced, only the real directory and its real
+  parent.
+- The format is versioned (magic, version, node id, length, CRC-32C). Every write rewrites the
+  whole log, which is linear in its size; compaction (v0.7) will bound it.
+- **What the tests prove:** process crashes and kills at every step of the write protocol, on
+  the local file system, never lose an acknowledged write or leave an unreadable state, and
+  injected or real I/O errors fail closed. Failures of `fsync` and of the recovery barrier are
+  injected after the real call, since a real `fsync` failure cannot be provoked portably.
+  **What they do not prove:** behaviour on power
+  loss, a lying drive cache, kernel crashes, or file systems that break the assumptions above
+  (some network file systems); those need fault-injecting block devices or real power cuts.
+  After a process crash at point 5 the rename is visible; after power loss it might not be,
+  which is still safe because nothing was acknowledged.
+
 ## Goals
 
 - Follow the Raft paper closely, so the code can be read side by side with it.
@@ -133,11 +216,11 @@ election: the timeout only re-arms its election timer.
 
 ```
 crates/
-  raft-core    pure protocol logic
+  raft-core       pure protocol logic
+  raft-storage    disk-backed hard state and log, crash recovery
 ```
 
-More crates (simulator, storage, network runtime, key-value store) will be added as the
-project grows.
+More crates (network runtime, key-value store) will be added as the project grows.
 
 ## Building
 
