@@ -3,8 +3,8 @@
 //! write, failing writes and stale timers and write outcomes, with every
 //! Figure 3 property checked after each step by the simulator in `common`.
 //!
-//! A failing run reports its seed, step, fault and the end of its trace.
-//! Replay it with
+//! A failing run reports its seed (or, for a scripted scenario, its test),
+//! step, fault and the end of its trace. Replay a seeded run with
 //!
 //! ```text
 //! RAFT_SEED=<seed> RAFT_SIZE=<size> cargo test -p raft-core --test faults replay -- --nocapture
@@ -112,8 +112,7 @@ fn a_failure_reports_its_seed_step_fault_and_trace() {
 /// converges.
 #[test]
 fn partition_reelection_restart_and_progress_after_heal() {
-    let mut c = Chaos::new(5, 0);
-    c.sim.manual_persist.clear();
+    let mut c = Chaos::scripted(5, "partition_reelection_restart_and_progress_after_heal");
     let commit = |c: &Chaos, n: u64| c.sim.node(n).commit_index().get();
 
     c.apply(Timeout(1));
@@ -197,9 +196,9 @@ fn partition_reelection_restart_and_progress_after_heal() {
         assert_eq!(c.sim.applied[&id(n)], expected, "applied by n{n}");
     }
     // Leaders of terms 1 and 2 are both in the history checked for
-    // Leader Completeness.
+    // Leader Completeness, as elected.
     assert_eq!(
-        c.sim.leader_logs.keys().copied().collect::<Vec<Term>>(),
+        c.sim.elected_logs.keys().copied().collect::<Vec<Term>>(),
         [term(1), term(2)]
     );
 
@@ -208,8 +207,13 @@ fn partition_reelection_restart_and_progress_after_heal() {
     for kind in ["partition", "heal", "crash_before_persist", "restart"] {
         assert_eq!(f[kind], 1, "{kind}: {f:?}");
     }
+    // n4 was running again when its old write outcome was fenced.
     for kind in ["stale_timer", "fenced_event", "fenced"] {
         assert_eq!(f[kind], 1, "{kind}: {f:?}");
+    }
+    // Every message went out oldest first, once.
+    for kind in ["duplicate", "reorder"] {
+        assert_eq!(f.get(kind), None, "{kind}: {f:?}");
     }
 }
 
@@ -220,8 +224,10 @@ fn partition_reelection_restart_and_progress_after_heal() {
 /// the leader of term 3 committed it, the leader of term 4 would fail it.
 #[test]
 fn figure_8_entry_of_an_earlier_term_is_not_committed_by_counting_replicas() {
-    let mut c = Chaos::new(5, 0);
-    c.sim.manual_persist.clear();
+    let mut c = Chaos::scripted(
+        5,
+        "figure_8_entry_of_an_earlier_term_is_not_committed_by_counting_replicas",
+    );
     let last_term = |c: &Chaos, n: u64| c.sim.node(n).last_log().term;
 
     // n1 leads term 1 and stores an entry on n2 only, then crashes.
@@ -288,8 +294,10 @@ fn figure_8_entry_of_an_earlier_term_is_not_committed_by_counting_replicas() {
 #[test]
 fn crash_before_and_after_a_write_restarts_from_the_last_durable_state() {
     for landed in [false, true] {
-        let mut c = Chaos::new(3, 0);
-        c.sim.manual_persist.clear();
+        let mut c = Chaos::scripted(
+            3,
+            "crash_before_and_after_a_write_restarts_from_the_last_durable_state",
+        );
         c.apply(Timeout(1));
         c.drain();
         c.apply(Propose(1));
@@ -335,4 +343,269 @@ fn crash_before_and_after_a_write_restarts_from_the_last_durable_state() {
         assert_eq!(expected("crash_after_persist"), u64::from(landed), "{f:?}");
         assert_eq!(expected("fenced"), 1, "{f:?}");
     }
+}
+
+/// Runs `fault`, which must fail a check, and returns the report.
+fn failure(c: &mut Chaos, fault: Fault) -> String {
+    let payload =
+        catch_unwind(AssertUnwindSafe(|| c.apply(fault.clone()))).expect_err("no check failed");
+    payload.downcast_ref::<String>().unwrap().clone()
+}
+
+fn assert_reports(report: &str, expected: &[&str]) {
+    for part in expected {
+        assert!(report.contains(part), "{part:?} missing in:\n{report}");
+    }
+}
+
+/// Three servers that have all applied one entry, proposed by n1 in term
+/// 1. `pad` idle steps first change the proposal's command.
+fn applied_everywhere(test: &'static str, pad: usize) -> Chaos {
+    let mut c = Chaos::scripted(3, test);
+    for _ in 0..pad {
+        c.apply(Heal);
+    }
+    c.apply(Timeout(1));
+    c.drain();
+    c.apply(Propose(1));
+    c.drain();
+    c.apply(Timeout(1));
+    c.drain();
+    for n in 1..=3 {
+        assert_eq!(c.sim.applied[&id(n)].len(), 1, "n{n}");
+    }
+    c
+}
+
+// The negative regressions below corrupt the simulated state through the
+// test's access to it, then check which step reports it.
+
+/// A crash step runs the checks: a disk that lost an applied entry fails
+/// there.
+#[test]
+fn applied_entry_missing_from_disk_is_caught_at_the_crash() {
+    let mut c = applied_everywhere("applied_entry_missing_from_disk_is_caught_at_the_crash", 0);
+    c.sim.disk_logs.get_mut(&id(2)).unwrap().clear();
+    let report = failure(&mut c, Crash(2));
+    assert_reports(
+        &report,
+        &[
+            "manual scenario applied_entry_missing_from_disk_is_caught_at_the_crash",
+            "fault Crash(2)",
+            "n2: applied entry i1 is not on its disk",
+            "--test faults applied_entry_missing_from_disk_is_caught_at_the_crash -- --exact",
+        ],
+    );
+    assert!(!report.contains("RAFT_SEED"), "{report}");
+}
+
+/// So does a failed write.
+#[test]
+fn applied_entry_missing_from_disk_is_caught_at_a_failed_write() {
+    let mut c = applied_everywhere(
+        "applied_entry_missing_from_disk_is_caught_at_a_failed_write",
+        0,
+    );
+    c.sim.manual_persist.insert(id(2));
+    c.apply(Propose(1));
+    c.drain();
+    assert!(c.sim.in_flight.contains_key(&id(2)));
+    c.sim.disk_logs.get_mut(&id(2)).unwrap().clear();
+    let report = failure(&mut c, PersistFail(2));
+    assert_reports(
+        &report,
+        &[
+            "fault PersistFail(2)",
+            "n2: applied entry i1 is not on its disk",
+        ],
+    );
+}
+
+/// n2's committed entry is replaced by a different one at the same index
+/// and term while its commit index stays at 1.
+#[test]
+fn committed_prefix_change_is_caught_while_the_commit_index_stays() {
+    const TEST: &str = "committed_prefix_change_is_caught_while_the_commit_index_stays";
+    let mut c = applied_everywhere(TEST, 0);
+    let forked = applied_everywhere(TEST, 1).sim.nodes[&id(2)].clone();
+    let node = c.sim.node(2);
+    assert_eq!(forked.commit_index(), node.commit_index());
+    assert_eq!(forked.log()[0].term, node.log()[0].term);
+    assert_ne!(forked.log(), node.log());
+    c.sim.nodes.insert(id(2), forked);
+    let report = failure(&mut c, Heal);
+    assert_reports(
+        &report,
+        &[
+            "fault Heal",
+            "n2: committed prefix changed at commit index 1",
+        ],
+    );
+}
+
+/// A leader whose peers are down takes a forged acknowledgement as a
+/// majority and commits; the entry is on its disk alone.
+#[test]
+fn isolated_leader_committing_without_a_durable_quorum_is_caught() {
+    let mut c = Chaos::scripted(
+        3,
+        "isolated_leader_committing_without_a_durable_quorum_is_caught",
+    );
+    c.apply(Timeout(1));
+    c.drain();
+    c.apply(Crash(2));
+    c.apply(Crash(3));
+    c.apply(Propose(1));
+    c.drain();
+    assert_eq!(c.sim.node(1).commit_index().get(), 0);
+    c.sim.forge(2, 1, reply_to(1, 1, true, 1, 1));
+    let report = failure(&mut c, Deliver);
+    assert_reports(
+        &report,
+        &[
+            "fault Deliver",
+            "n1: committed i1 in t1 while it is on 1 of 3 disks",
+        ],
+    );
+}
+
+/// n3 wins term 2 with a forged vote and a log without n1's entry, then
+/// crashes. Only afterwards does n1, still leading term 1, receive a late
+/// acknowledgement and commit that entry on a real majority. Its absence
+/// from n3's log at election is caught though n3 no longer runs.
+#[test]
+fn entry_seen_committed_after_a_later_leader_was_elected_without_it_is_caught() {
+    let mut c = Chaos::scripted(
+        3,
+        "entry_seen_committed_after_a_later_leader_was_elected_without_it_is_caught",
+    );
+    let position = |c: &Chaos, from: u64, to: u64| {
+        c.sim
+            .queue
+            .iter()
+            .position(|e| e.from == id(from) && e.to == id(to))
+            .unwrap()
+    };
+    c.apply(Timeout(1));
+    c.drain();
+    c.apply(Propose(1));
+    c.apply(Drop(position(&c, 1, 3)));
+    c.apply(Deliver);
+    // n2's acknowledgement waits; n3's requests for votes are lost.
+    c.apply(Timeout(3));
+    c.apply(Drop(position(&c, 3, 1)));
+    c.apply(Drop(position(&c, 3, 2)));
+    c.sim.forge(2, 3, vote(2, true));
+    c.apply(Reorder(position(&c, 2, 3)));
+    assert_eq!(c.sim.node(3).role(), Role::Leader);
+    assert!(c.sim.node(3).log().is_empty());
+    c.apply(Crash(3));
+
+    assert_eq!(position(&c, 2, 1), 0);
+    let report = failure(&mut c, Deliver);
+    assert_reports(
+        &report,
+        &[
+            "fault Deliver",
+            "n3 was elected leader of t2 without entry i1 committed in t1",
+        ],
+    );
+    assert_eq!(c.sim.node(1).commit_index().get(), 1);
+}
+
+/// After a restart the new incarnation reuses the old one's timer and
+/// write tokens. The host fences the old incarnation's timeout and write
+/// outcome, which change nothing; the same tokens from the running
+/// incarnation take effect.
+#[test]
+fn same_tokens_of_an_earlier_incarnation_are_fenced_and_current_ones_act() {
+    let mut c = Chaos::scripted(
+        3,
+        "same_tokens_of_an_earlier_incarnation_are_fenced_and_current_ones_act",
+    );
+    c.sim.manual_persist.insert(id(2));
+    let old_timer = c.sim.token(2);
+    c.apply(Timeout(2));
+    let old_write = c.sim.in_flight[&id(2)].0;
+    c.apply(Crash(2));
+    c.apply(Restart(2));
+    let stale = |c: &Chaos, event: Event| {
+        c.sim
+            .stale
+            .iter()
+            .position(|(n, _, e)| *n == id(2) && *e == event)
+            .unwrap()
+    };
+
+    assert_eq!(c.sim.token(2), old_timer);
+    let before = c.sim.observable(id(2));
+    c.apply(Fenced(stale(&c, Event::Timeout(old_timer))));
+    assert_eq!(c.sim.observable(id(2)), before);
+    assert_eq!(c.sim.node(2).current_term(), term(0));
+    assert_eq!(c.sim.faults["fenced"], 1);
+
+    c.apply(Timeout(2));
+    assert_eq!(c.sim.node(2).current_term(), term(1));
+    assert_eq!(c.sim.in_flight[&id(2)].0, old_write);
+    let before = c.sim.observable(id(2));
+    c.apply(Fenced(stale(&c, Event::Persisted(old_write))));
+    assert_eq!(c.sim.observable(id(2)), before);
+    assert!(c.sim.in_flight.contains_key(&id(2)));
+    assert_eq!(c.sim.faults["fenced"], 2);
+
+    let queued = c.sim.queue.len();
+    c.apply(PersistOk(2));
+    assert_eq!(c.sim.node(2).durable_hard_state(), hard(1, Some(2)));
+    assert_eq!(c.sim.queue.len(), queued + 2, "the vote requests went out");
+}
+
+/// `duplicate` counts a message processed a second time, `reorder` one
+/// processed before an earlier message to the same server, and `fenced` an
+/// event dropped while a newer incarnation runs; the steps alone count
+/// nothing.
+#[test]
+fn delivery_and_fencing_counters_count_only_what_took_effect() {
+    let mut c = Chaos::scripted(
+        3,
+        "delivery_and_fencing_counters_count_only_what_took_effect",
+    );
+    let count = |c: &Chaos, kind| c.sim.faults.get(kind).copied().unwrap_or(0);
+    let to = |c: &Chaos| c.sim.queue.iter().map(|e| e.to.get()).collect::<Vec<_>>();
+    c.apply(Timeout(1));
+    c.drain();
+    c.apply(Propose(1));
+    c.apply(Propose(1));
+    assert_eq!(to(&c), [2, 3, 2, 3]);
+
+    // Overtaking a message to another server is no inversion.
+    c.apply(Reorder(1));
+    assert_eq!(to(&c), [2, 2, 3, 1]);
+    assert_eq!((count(&c, "reorder_step"), count(&c, "reorder")), (1, 0));
+    c.apply(Reorder(1));
+    assert_eq!((count(&c, "reorder_step"), count(&c, "reorder")), (2, 1));
+
+    // A copy whose original is lost is delivered once.
+    c.apply(Duplicate(0));
+    c.apply(Drop(0));
+    c.drain();
+    assert_eq!(
+        (count(&c, "duplicate_queued"), count(&c, "duplicate")),
+        (1, 0)
+    );
+    c.apply(Timeout(1));
+    c.apply(Duplicate(0));
+    c.drain();
+    assert_eq!(
+        (count(&c, "duplicate_queued"), count(&c, "duplicate")),
+        (2, 1)
+    );
+
+    // An old event for a server that is down is not fenced: nothing runs.
+    c.apply(Crash(3));
+    let of_n3 = |c: &Chaos| c.sim.stale.iter().position(|(n, ..)| *n == id(3)).unwrap();
+    c.apply(Fenced(of_n3(&c)));
+    assert_eq!((count(&c, "fenced_event"), count(&c, "fenced")), (1, 0));
+    c.apply(Restart(3));
+    c.apply(Fenced(of_n3(&c)));
+    assert_eq!((count(&c, "fenced_event"), count(&c, "fenced")), (2, 1));
 }

@@ -50,19 +50,24 @@ no wall clock, so a seed and cluster size name one run exactly.
   halted node); restarts with `Node::new` from the last durable state; timeouts of superseded
   timers and repeated outcomes of completed writes, which the node must ignore or reject
   without changing; and timeouts and write outcomes of an earlier incarnation, which the host
-  fences. Each fault that takes effect is counted, and the sweep asserts every counter moved.
-- **Checks after every step** (Figure 3): Election Safety; Leader Append-Only; Log Matching
-  (no two durable entries share an index and term but differ, and logs of running nodes and
-  disks of crashed ones agree up to any shared entry); Leader Completeness against every
-  leader in the history, crashed or deposed ones included; State Machine Safety; in-order
-  apply; and the durability contract. `commitIndex`, `lastApplied` and the state machine are
-  volatile, so a restarted node applies again from index 1; what must survive is the log,
-  including every entry the node applied.
+  fences. Each step is counted, and so is what took effect: `duplicate` only when a node
+  processes a message a second time, `reorder` only when it processes a message before one
+  sent to it earlier, `fenced` only when an old incarnation's event is dropped while a newer
+  one runs. The sweep asserts every counter moved.
+- **Checks after every step** (Figure 3), including crashes, failed writes and network
+  changes: Election Safety; Leader Append-Only; Log Matching (no two durable entries share an
+  index and term but differ, and logs of running nodes and disks of crashed ones agree up to
+  any shared entry); Leader Completeness against each leader's log as it was at election,
+  crashed or deposed leaders included; a newly committed entry must be on a majority of disks
+  at that moment; a node's committed prefix never changes within an incarnation; State
+  Machine Safety; in-order apply; and the durability contract. `commitIndex`, `lastApplied`
+  and the state machine are volatile, so a restarted node applies again from index 1; what
+  must survive is the log, including every entry the node applied.
 - **After the faults stop**, the cluster must elect a leader and bring every server to one
   fully committed and applied log that keeps every entry ever committed.
 
-A failure reports its seed, size, step, fault and the end of the trace. Replay a run and
-print its full trace with
+A failure reports its seed (or, for a hand-written scenario, the test to rerun), size,
+step, fault and the end of the trace. Replay a seeded run and print its full trace with
 
 ```bash
 RAFT_SEED=17 RAFT_SIZE=5 cargo test -p raft-core --test faults replay -- --nocapture
